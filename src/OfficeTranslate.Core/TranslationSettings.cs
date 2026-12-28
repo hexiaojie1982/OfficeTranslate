@@ -5,6 +5,15 @@ namespace OfficeTranslate.Core
 {
     public enum ProviderKind { OpenAiCompatible, Ollama }
 
+    public sealed class FunctionParameters
+    {
+        public decimal Temperature { get; set; }
+        public string ReasoningEffort { get; set; } = "off";
+        public bool PreserveThinking { get; set; }
+
+        internal string CacheKey => FormattableString.Invariant($"{Temperature:G29}:{ReasoningEffort}:{PreserveThinking}");
+    }
+
     public sealed class TranslationSettings
     {
         public ProviderKind Provider { get; set; } = ProviderKind.Ollama;
@@ -37,6 +46,13 @@ namespace OfficeTranslate.Core
         public string ChatSummarySystemPrompt { get => ChatPrompts.Resolve(UiLanguage, ChatMode.Summarize, _chatSummaryPrompt); set => _chatSummaryPrompt = value; }
         public string ChatRewriteSystemPrompt { get => ChatPrompts.Resolve(UiLanguage, ChatMode.Rewrite, _chatRewritePrompt); set => _chatRewritePrompt = value; }
         public string ChatTranslateSystemPrompt { get => ChatPrompts.Resolve(UiLanguage, ChatMode.Translate, _chatTranslatePrompt); set => _chatTranslatePrompt = value; }
+        public bool FunctionParametersEnabled { get; set; }
+        public FunctionParameters TranslationParameters { get; set; } = new FunctionParameters { Temperature = 0.3m };
+        public FunctionParameters ChatParameters { get; set; } = new FunctionParameters { Temperature = 0.7m, ReasoningEffort = "low" };
+        public FunctionParameters OcrParameters { get; set; } = new FunctionParameters();
+
+        internal bool UseFunctionParameters => FunctionParametersEnabled && Provider == ProviderKind.OpenAiCompatible;
+
         public int ChatContextTokens { get; set; } = 8192;
         public int ChatOutputTokens { get; set; } = 1024;
         public bool ChatUseTranslationSettings { get; set; }

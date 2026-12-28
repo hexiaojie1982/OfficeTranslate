@@ -1,5 +1,11 @@
 # 更新记录
 
+## 2.3.10 — 2026-12-29
+
+- Word、Excel 和 PowerPoint 新增「分功能参数」，默认关闭，旧配置沿用原请求。启用后，OpenAI 兼容请求按功能设置顶层 `temperature` 和 `extra_body.chat_template_kwargs`。
+- 翻译、Chat、纯 OCR 默认温度分别为 0.3、0.7、0，推理强度分别为 off、low、off，均关闭保留思考。Chat 翻译和图片翻译使用翻译组。纯 OCR 保留 JSON 输出格式。
+- 翻译和 OCR 会话缓存按生效参数区分。模型列表查询继续使用无请求体的 GET。
+
 ## 2.3.9 — 2026-10-21
 
 产品、程序集及安装注册版本：**2.3.9.0**；开发分支 `fix/security-audit-findings`，基于 main `3fba5c2`（2.3.8）。本次仅提交 PR，未合并、未打 tag、未发布或发送安装包。

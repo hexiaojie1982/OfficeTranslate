@@ -27,6 +27,7 @@ namespace OfficeTranslate.Core
                 string.IsNullOrWhiteSpace(settings.ImageModel) ? settings.Model : settings.ImageModel,
                 imageHash
             });
+            if (settings.UseFunctionParameters) material += "\u001F" + settings.OcrParameters.CacheKey;
             return TranslationSessionCache.Hash(material);
         }
 

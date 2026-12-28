@@ -165,6 +165,7 @@ namespace OfficeTranslate.Core
                 settings.MaxCharactersPerChunk.ToString(),
                 text ?? string.Empty
             });
+            if (settings.UseFunctionParameters) material += "\u001F" + settings.TranslationParameters.CacheKey;
             return Hash(material);
         }
 

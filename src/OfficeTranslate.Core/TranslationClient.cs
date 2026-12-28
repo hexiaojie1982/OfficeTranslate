@@ -164,13 +164,13 @@ namespace OfficeTranslate.Core
                     : settings.BaseUrl.TrimEnd('/') + "/chat/completions";
                 try
                 {
-                    result = await RequestImageRegionsAsync(endpoint, model, prompt, base64, settings, token, true).ConfigureAwait(false);
+                    result = await RequestImageRegionsAsync(endpoint, model, prompt, base64, settings, token, true, settings.TranslationParameters).ConfigureAwait(false);
                 }
                 catch (ImageFormatNotSupportedException)
                 {
                     // Older compatible servers can reject structured output;
                     // fallback still has the SAME image token budget and prompt.
-                    result = await RequestImageRegionsAsync(endpoint, model, prompt, base64, settings, token, false).ConfigureAwait(false);
+                    result = await RequestImageRegionsAsync(endpoint, model, prompt, base64, settings, token, false, settings.TranslationParameters).ConfigureAwait(false);
                 }
                 finishReason = result.FinishReason;
                 truncated = result.Truncated;
@@ -214,7 +214,7 @@ namespace OfficeTranslate.Core
 
         internal const int ImageMaxOutputTokens = 8192;
 
-        private async Task<ImageRecognitionResult> RequestImageRegionsAsync(string endpoint, string model, string prompt, string base64, TranslationSettings settings, CancellationToken token, bool structuredOutput, Action<string>? captureContent = null)
+        private async Task<ImageRecognitionResult> RequestImageRegionsAsync(string endpoint, string model, string prompt, string base64, TranslationSettings settings, CancellationToken token, bool structuredOutput, FunctionParameters parameters, Action<string>? captureContent = null)
         {
             object body;
             if (settings.Provider == ProviderKind.Ollama)
@@ -228,9 +228,16 @@ namespace OfficeTranslate.Core
             else
             {
                 var messages = new object[] { new { role = "user", content = new object[] { new { type = "text", text = prompt }, new { type = "image_url", image_url = new { url = "data:image/png;base64," + base64 } } } } };
-                body = structuredOutput
-                    ? (object)new { model, temperature = 0.1, max_tokens = ImageMaxOutputTokens, response_format = new { type = "json_object" }, messages }
-                    : new { model, temperature = 0.1, max_tokens = ImageMaxOutputTokens, messages };
+                var request = new Dictionary<string, object>
+                {
+                    ["model"] = model,
+                    ["temperature"] = 0.1,
+                    ["max_tokens"] = ImageMaxOutputTokens
+                };
+                if (structuredOutput) request["response_format"] = new { type = "json_object" };
+                request["messages"] = messages;
+                if (settings.UseFunctionParameters) ApplyFunctionParameters(request, parameters);
+                body = request;
             }
             using (var response = await SendWithRetryAsync(() => CreateRequest(endpoint, body, settings.ApiKey), token, imageRequest: true).ConfigureAwait(false))
             {
@@ -443,6 +450,7 @@ namespace OfficeTranslate.Core
                 if (IsOfficialDeepSeekEndpoint(settings.BaseUrl))
                     body["thinking"] = new Dictionary<string, object> { ["type"] = "disabled" };
                 if (useCacheKey) body["prompt_cache_key"] = prompt.CacheKey;
+                if (settings.UseFunctionParameters) ApplyFunctionParameters(body, settings.TranslationParameters);
                 using (var response = await SendWithRetryAsync(() => CreateRequest(endpoint, body, settings.ApiKey), token).ConfigureAwait(false))
                 {
                     var raw = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -589,6 +597,19 @@ namespace OfficeTranslate.Core
                 }
             }
             return fallback;
+        }
+
+        private static void ApplyFunctionParameters(Dictionary<string, object> body, FunctionParameters parameters)
+        {
+            body["temperature"] = parameters.Temperature;
+            body["extra_body"] = new
+            {
+                chat_template_kwargs = new
+                {
+                    preserve_thinking = parameters.PreserveThinking,
+                    reasoning_effort = parameters.ReasoningEffort
+                }
+            };
         }
 
         private HttpRequestMessage CreateRequest(string endpoint, object body, string apiKey)

@@ -1,0 +1,230 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using OfficeTranslate.Core;
+using OfficeTranslate.WordAddIn;
+
+namespace OfficeTranslate.Tests
+{
+    [TestClass]
+    public sealed class FunctionParameterTests
+    {
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        private static readonly CancellationToken Token = CancellationToken.None;
+        private static TranslationSettings Settings(bool enabled) => new TranslationSettings {
+            Provider = ProviderKind.OpenAiCompatible, Model = "qwen4",
+            BaseUrl = "http://localhost:8000/v1", FunctionParametersEnabled = enabled
+        };
+
+        private sealed class Recorder : HttpMessageHandler
+        {
+            public readonly List<byte[]> Bodies = new List<byte[]>();
+            public bool RejectFirst;
+            public bool RejectStream;
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+            {
+                if (request.Method == HttpMethod.Get)
+                {
+                    Assert.AreEqual("/v1/models", request.RequestUri!.AbsolutePath);
+                    Assert.IsNull(request.Content);
+                    return new HttpResponseMessage { Content = new StringContent("{\"data\":[{\"id\":\"qwen4\"}]}") };
+                }
+                var bytes = await request.Content!.ReadAsByteArrayAsync();
+                Bodies.Add(bytes);
+                if (RejectFirst && Bodies.Count == 1)
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("unsupported response_format") };
+                var body = Encoding.UTF8.GetString(bytes);
+                if (RejectStream && body.Contains("\"stream\":true"))
+                    return new HttpResponseMessage { Content = new StringContent("{}") };
+                var answer = body.Contains("image_url") ? "{\"regions\":[]}" : "中文";
+                return new HttpResponseMessage {
+                    Content = new StringContent(Json.Serialize(new { choices = new[] { new { message = new { content = answer } } } }))
+                };
+            }
+        }
+
+        private static Dictionary<string, object> Parse(byte[] bytes) =>
+            Json.Deserialize<Dictionary<string, object>>(Encoding.UTF8.GetString(bytes));
+
+        private static void CheckGroup(byte[] bytes, decimal temperature, string effort, bool preserve = false)
+        {
+            var body = Parse(bytes);
+            Assert.AreEqual(temperature, Convert.ToDecimal(body["temperature"]));
+            var extra = (Dictionary<string, object>)body["extra_body"];
+            Assert.AreEqual(1, extra.Count);
+            var kwargs = (Dictionary<string, object>)extra["chat_template_kwargs"];
+            Assert.AreEqual(2, kwargs.Count);
+            Assert.AreEqual(effort, kwargs["reasoning_effort"]);
+            Assert.AreEqual(preserve, kwargs["preserve_thinking"]);
+        }
+
+        [TestMethod]
+        public async Task Disabled_UsesLegacyRequestBytesEvenWithCustomValues()
+        {
+            var settings = Settings(false);
+            settings.ChatParameters.ReasoningEffort = "high";
+            settings.TranslationParameters.Temperature = 1.2m;
+            settings.OcrParameters.PreserveThinking = true;
+            var handler = new Recorder();
+            using (var client = new TranslationClient(handler))
+            {
+                await client.TranslateAsync("Hello", settings, Token);
+                await client.ChatAsync(new[] { new ChatMessage("user", "Hello") }, settings, 512, _ => { }, Token);
+                await client.RecognizeImageAsync(new byte[] { 1, 2, 3 }, settings, Token);
+                await client.TranslateImageAsync(new byte[] { 1, 2, 3 }, settings, Token);
+            }
+            // Captured from the 2.3.9 client, including field order and UTF-8 encoding.
+            CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(
+                @"{""model"":""qwen4"",""temperature"":0.1,""max_tokens"":256,""messages"":[{""role"":""system"",""content"":""你是专业翻译。自动识别输入的源语言，将输入完整翻译成简体中文。译文正文必须使用简体中文书写。只输出译文，不解释，不添加标题；保留换行、编号和占位符。""},{""role"":""user"",""content"":""Hello""}]}"), handler.Bodies[0]);
+            CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(
+                @"{""model"":""qwen4"",""messages"":[{""role"":""user"",""content"":""Hello""}],""stream"":true,""temperature"":0.2,""max_tokens"":512}"), handler.Bodies[1]);
+            foreach (var bytes in handler.Bodies.Skip(2))
+            {
+                var messages = Parse(bytes)["messages"];
+                var expected = Json.Serialize(new { model = "qwen4", temperature = 0.1, max_tokens = 8192,
+                    response_format = new { type = "json_object" }, messages });
+                CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(expected), bytes);
+            }
+        }
+
+        [TestMethod]
+        public async Task Enabled_SeparatesTextImageAndOcrAndKeepsStructuredOutput()
+        {
+            var settings = Settings(true);
+            var handler = new Recorder();
+            using (var client = new TranslationClient(handler))
+            {
+                await client.TranslateAsync("Hello", settings, Token);
+                await client.RecognizeImageAsync(new byte[] { 1, 2, 3 }, settings, Token);
+                await client.TranslateImageAsync(new byte[] { 1, 2, 3 }, settings, Token);
+                CollectionAssert.AreEqual(new[] { "qwen4" }, (await client.GetModelsAsync(settings, Token)).ToArray());
+            }
+            CheckGroup(handler.Bodies[0], 0.3m, "off");
+            CheckGroup(handler.Bodies[1], 0m, "off");
+            CheckGroup(handler.Bodies[2], 0.3m, "off");
+            foreach (var bytes in handler.Bodies.Skip(1))
+                Assert.AreEqual("json_object", ((Dictionary<string, object>)Parse(bytes)["response_format"])["type"]);
+        }
+
+        [DataTestMethod]
+        [DataRow(ChatMode.Question)]
+        [DataRow(ChatMode.Rewrite)]
+        [DataRow(ChatMode.Summarize)]
+        [DataRow(ChatMode.Translate)]
+        public async Task Chat_UsesModeForStreamingAndRecovery(ChatMode mode)
+        {
+            var settings = Settings(true);
+            var handler = new Recorder { RejectStream = true };
+            using (var client = new TranslationClient(handler))
+            {
+                var messages = new[] { new ChatMessage("user", "Hello") };
+                await client.ChatAsync(messages, settings, 512, _ => { }, Token, mode);
+                settings.ChatParameters.ReasoningEffort = "high";
+                settings.ChatParameters.Temperature = 0.85m;
+                settings.ChatParameters.PreserveThinking = true;
+                await client.ChatAsync(messages, settings, 512, _ => { }, Token, mode);
+            }
+            Assert.AreEqual(4, handler.Bodies.Count);
+            for (var i = 0; i < handler.Bodies.Count; i++)
+            {
+                Assert.AreEqual(i % 2 == 0, Parse(handler.Bodies[i])["stream"]);
+                if (mode == ChatMode.Translate) CheckGroup(handler.Bodies[i], 0.3m, "off");
+                else if (i < 2) CheckGroup(handler.Bodies[i], 0.7m, "low");
+                else CheckGroup(handler.Bodies[i], 0.85m, "high", true);
+            }
+        }
+
+        [TestMethod]
+        public async Task Ocr_FormatFallbackKeepsParameters()
+        {
+            var handler = new Recorder { RejectFirst = true };
+            var settings = Settings(true);
+            settings.OcrParameters.Temperature = 0.15m;
+            using (var client = new TranslationClient(handler))
+                await client.RecognizeImageAsync(new byte[] { 4, 5, 6 }, settings, Token);
+            Assert.IsTrue(Parse(handler.Bodies[0]).ContainsKey("response_format"));
+            Assert.IsFalse(Parse(handler.Bodies[1]).ContainsKey("response_format"));
+            foreach (var bytes in handler.Bodies) CheckGroup(bytes, 0.15m, "off");
+        }
+
+        [TestMethod]
+        public void CacheKeys_OnlyTrackActiveParametersForTheirFunction()
+        {
+            var settings = Settings(false);
+            var image = new byte[] { 1 };
+            var original = TranslationSessionCache.CreateKey(settings, "text");
+            var ocr = OcrSessionCache.CreateKey(settings, image);
+            settings.TranslationParameters.Temperature = 1;
+            Assert.AreEqual(original, TranslationSessionCache.CreateKey(settings, "text"));
+            settings.FunctionParametersEnabled = true;
+            var active = TranslationSessionCache.CreateKey(settings, "text");
+            Assert.AreNotEqual(original, active);
+            Assert.AreNotEqual(ocr, OcrSessionCache.CreateKey(settings, image));
+            settings.OcrParameters.Temperature = 1;
+            Assert.AreEqual(active, TranslationSessionCache.CreateKey(settings, "text"));
+            settings.TranslationParameters.ReasoningEffort = "high";
+            Assert.AreNotEqual(active, TranslationSessionCache.CreateKey(settings, "text"));
+        }
+
+        [DataTestMethod]
+        [DataRow("Word", "zh-CN")]
+        [DataRow("Excel", "en")]
+        [DataRow("PowerPoint", "ja")]
+        public void Settings_LegacyDefaultsAndSaveRoundTrip(string host, string language)
+        {
+            DocumentChatHostTests.Sta(() =>
+            {
+                var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".json");
+                var store = new SettingsStore();
+                const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(SettingsStore).GetField("_path", hidden)!.SetValue(store, path);
+                try
+                {
+                    File.WriteAllText(path, Json.Serialize(new { UiLanguage = language, Glossary = "a=b", Model = "old" }));
+                    var legacy = store.Load();
+                    Assert.IsFalse(legacy.FunctionParametersEnabled);
+                    Assert.AreEqual(0.3m, legacy.TranslationParameters.Temperature);
+                    Assert.AreEqual("low", legacy.ChatParameters.ReasoningEffort);
+                    Assert.AreEqual(0m, legacy.OcrParameters.Temperature);
+                    var type = DocumentChatHostTests.Host(host).GetType("OfficeTranslate.WordAddIn.SettingsForm", true)!;
+                    using (var form = (Form)Activator.CreateInstance(type, store)!)
+                    {
+                        var tabs = form.Controls[0].Controls.OfType<TabControl>().Single();
+                        var page = tabs.TabPages[1];
+                        Assert.AreEqual(UiText.Get(language, "FunctionParameters"), page.Text);
+                        var layout = page.Controls.OfType<TableLayoutPanel>().Single();
+                        var toggle = layout.Controls.OfType<CheckBox>().Single();
+                        var groups = layout.Controls.OfType<TableLayoutPanel>().Single();
+                        Assert.IsFalse(toggle.Checked);
+                        Assert.IsFalse(groups.Enabled);
+                        toggle.Checked = true;
+                        Assert.IsTrue(groups.Enabled);
+                        ((NumericUpDown)groups.GetControlFromPosition(1, 1)!).Value = 0.45m;
+                        ((ComboBox)groups.GetControlFromPosition(2, 2)!).SelectedItem = "high";
+                        ((CheckBox)groups.GetControlFromPosition(3, 3)!).Checked = true;
+                        Assert.IsFalse(store.Load().FunctionParametersEnabled);
+                        type.GetMethod("SaveClicked", hidden)!.Invoke(form, new object[] { form, EventArgs.Empty });
+                    }
+                    var saved = store.Load();
+                    Assert.IsTrue(saved.FunctionParametersEnabled);
+                    Assert.AreEqual(0.45m, saved.TranslationParameters.Temperature);
+                    Assert.AreEqual("high", saved.ChatParameters.ReasoningEffort);
+                    Assert.IsTrue(saved.OcrParameters.PreserveThinking);
+                    Assert.AreEqual("a=b", saved.Glossary);
+                    Assert.AreEqual("old", saved.Model);
+                }
+                finally { File.Delete(path); }
+            });
+        }
+    }
+}
