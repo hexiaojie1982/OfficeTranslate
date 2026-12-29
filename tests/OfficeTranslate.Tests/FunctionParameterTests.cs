@@ -131,7 +131,7 @@ namespace OfficeTranslate.Tests
                 await client.ChatAsync(messages, settings, 512, _ => { }, Token, mode);
                 settings.ChatParameters.ReasoningEffort = "high";
                 settings.ChatParameters.Temperature = 0.85m;
-                settings.ChatParameters.PreserveThinking = true;
+                settings.ChatParameters.PreserveThinking = false;
                 await client.ChatAsync(messages, settings, 512, _ => { }, Token, mode);
             }
             Assert.AreEqual(4, handler.Bodies.Count);
@@ -139,8 +139,8 @@ namespace OfficeTranslate.Tests
             {
                 Assert.AreEqual(i % 2 == 0, Parse(handler.Bodies[i])["stream"]);
                 if (mode == ChatMode.Translate) CheckGroup(handler.Bodies[i], 0.3m, "off");
-                else if (i < 2) CheckGroup(handler.Bodies[i], 0.7m, "low");
-                else CheckGroup(handler.Bodies[i], 0.85m, "high", true);
+                else if (i < 2) CheckGroup(handler.Bodies[i], 0.7m, "low", true);
+                else CheckGroup(handler.Bodies[i], 0.85m, "high");
             }
         }
 
@@ -176,6 +176,20 @@ namespace OfficeTranslate.Tests
             Assert.AreNotEqual(active, TranslationSessionCache.CreateKey(settings, "text"));
         }
 
+        private static void AssertDefaults(TranslationSettings settings)
+        {
+            Assert.IsTrue(settings.FunctionParametersEnabled);
+            Assert.AreEqual(0.3m, settings.TranslationParameters.Temperature);
+            Assert.AreEqual("off", settings.TranslationParameters.ReasoningEffort);
+            Assert.IsFalse(settings.TranslationParameters.PreserveThinking);
+            Assert.AreEqual(0.7m, settings.ChatParameters.Temperature);
+            Assert.AreEqual("low", settings.ChatParameters.ReasoningEffort);
+            Assert.IsTrue(settings.ChatParameters.PreserveThinking);
+            Assert.AreEqual(0m, settings.OcrParameters.Temperature);
+            Assert.AreEqual("off", settings.OcrParameters.ReasoningEffort);
+            Assert.IsFalse(settings.OcrParameters.PreserveThinking);
+        }
+
         [DataTestMethod]
         [DataRow("Word", "zh-CN")]
         [DataRow("Excel", "en")]
@@ -190,12 +204,9 @@ namespace OfficeTranslate.Tests
                 typeof(SettingsStore).GetField("_path", hidden)!.SetValue(store, path);
                 try
                 {
+                    AssertDefaults(store.Load());
                     File.WriteAllText(path, Json.Serialize(new { UiLanguage = language, Glossary = "a=b", Model = "old" }));
-                    var legacy = store.Load();
-                    Assert.IsFalse(legacy.FunctionParametersEnabled);
-                    Assert.AreEqual(0.3m, legacy.TranslationParameters.Temperature);
-                    Assert.AreEqual("low", legacy.ChatParameters.ReasoningEffort);
-                    Assert.AreEqual(0m, legacy.OcrParameters.Temperature);
+                    AssertDefaults(store.Load());
                     var type = DocumentChatHostTests.Host(host).GetType("OfficeTranslate.WordAddIn.SettingsForm", true)!;
                     using (var form = (Form)Activator.CreateInstance(type, store)!)
                     {
@@ -205,14 +216,19 @@ namespace OfficeTranslate.Tests
                         var layout = page.Controls.OfType<TableLayoutPanel>().Single();
                         var toggle = layout.Controls.OfType<CheckBox>().Single();
                         var groups = layout.Controls.OfType<TableLayoutPanel>().Single();
-                        Assert.IsFalse(toggle.Checked);
+                        Assert.IsTrue(toggle.Checked);
+                        Assert.IsTrue(groups.Enabled);
+                        Assert.IsFalse(((CheckBox)groups.GetControlFromPosition(3, 1)!).Checked);
+                        Assert.IsTrue(((CheckBox)groups.GetControlFromPosition(3, 2)!).Checked);
+                        Assert.IsFalse(((CheckBox)groups.GetControlFromPosition(3, 3)!).Checked);
+                        toggle.Checked = false;
                         Assert.IsFalse(groups.Enabled);
                         toggle.Checked = true;
                         Assert.IsTrue(groups.Enabled);
                         ((NumericUpDown)groups.GetControlFromPosition(1, 1)!).Value = 0.45m;
                         ((ComboBox)groups.GetControlFromPosition(2, 2)!).SelectedItem = "high";
                         ((CheckBox)groups.GetControlFromPosition(3, 3)!).Checked = true;
-                        Assert.IsFalse(store.Load().FunctionParametersEnabled);
+                        AssertDefaults(store.Load());
                         type.GetMethod("SaveClicked", hidden)!.Invoke(form, new object[] { form, EventArgs.Empty });
                     }
                     var saved = store.Load();
@@ -222,6 +238,13 @@ namespace OfficeTranslate.Tests
                     Assert.IsTrue(saved.OcrParameters.PreserveThinking);
                     Assert.AreEqual("a=b", saved.Glossary);
                     Assert.AreEqual("old", saved.Model);
+
+                    saved.FunctionParametersEnabled = false;
+                    saved.ChatParameters.PreserveThinking = false;
+                    store.Save(saved);
+                    var disabled = store.Load();
+                    Assert.IsFalse(disabled.FunctionParametersEnabled);
+                    Assert.IsFalse(disabled.ChatParameters.PreserveThinking);
                 }
                 finally { File.Delete(path); }
             });

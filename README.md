@@ -1,8 +1,8 @@
 # OfficeTranslate for Microsoft Office（原生 COM 加载项）
 
-当前开发版本 **2.3.10.0**。Word、Excel 和 PowerPoint 共用「翻译服务设置 → 分功能参数」。仅在内网 vLLM / LiteLLM 服务上启用，使用官方 API 时请保持关闭。
+当前开发版本 **2.3.11.0**。Word、Excel 和 PowerPoint 共用「翻译服务设置 → 分功能参数」。此开关默认开启，适用于内网 vLLM / LiteLLM 服务。使用官方 API 时请手动关闭。
 
-默认关闭。启用后，翻译（含图片翻译和 Chat 翻译按钮）、Chat（对话、总结、改写）和纯 OCR 分别使用各自的温度、推理强度和保留思考设置。参数随「保存」写入，旧配置自动采用关闭状态。
+启用后，翻译（含图片翻译和 Chat 翻译按钮）、Chat（对话、总结、改写）和纯 OCR 分别使用各自的温度、推理强度和保留思考设置。仅 Chat 组默认保留思考。旧配置缺少总开关时默认开启，已保存的选择继续生效。参数随「保存」写入。
 
 2.3.9 修复 Excel 公式注入、Chat 响应读取无界、HTTP API Key 保存警告及 OCR 响应、区域数量和取消边界。详见 [安全审计验证记录](tests/VALIDATION-2.3.9-SECURITY-AUDIT.md)。
 

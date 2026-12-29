@@ -46,9 +46,9 @@ namespace OfficeTranslate.Core
         public string ChatSummarySystemPrompt { get => ChatPrompts.Resolve(UiLanguage, ChatMode.Summarize, _chatSummaryPrompt); set => _chatSummaryPrompt = value; }
         public string ChatRewriteSystemPrompt { get => ChatPrompts.Resolve(UiLanguage, ChatMode.Rewrite, _chatRewritePrompt); set => _chatRewritePrompt = value; }
         public string ChatTranslateSystemPrompt { get => ChatPrompts.Resolve(UiLanguage, ChatMode.Translate, _chatTranslatePrompt); set => _chatTranslatePrompt = value; }
-        public bool FunctionParametersEnabled { get; set; }
+        public bool FunctionParametersEnabled { get; set; } = true;
         public FunctionParameters TranslationParameters { get; set; } = new FunctionParameters { Temperature = 0.3m };
-        public FunctionParameters ChatParameters { get; set; } = new FunctionParameters { Temperature = 0.7m, ReasoningEffort = "low" };
+        public FunctionParameters ChatParameters { get; set; } = new FunctionParameters { Temperature = 0.7m, ReasoningEffort = "low", PreserveThinking = true };
         public FunctionParameters OcrParameters { get; set; } = new FunctionParameters();
 
         internal bool UseFunctionParameters => FunctionParametersEnabled && Provider == ProviderKind.OpenAiCompatible;

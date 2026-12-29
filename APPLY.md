@@ -1,18 +1,18 @@
 # OfficeTranslate 应用说明
 
-当前开发版本 **2.3.10.0**，分支 `fix/security-audit-findings`。
+当前开发版本 **2.3.11.0**，分支 `fix/security-audit-findings`。
 
 ## 分功能参数
 
-在「翻译服务设置 → 分功能参数」启用内网 vLLM / LiteLLM 参数。官方 API 请保持关闭。Ollama 使用原生请求格式。温度可在 0–2 范围内编辑，推理强度可选 off、low、high。
+「翻译服务设置 → 分功能参数」默认开启，适用于内网 vLLM / LiteLLM。使用官方 API 时请手动关闭。Ollama 使用原生请求格式。温度可在 0–2 范围内编辑，推理强度可选 off、low、high。
 
 | 功能 | 温度 | 推理强度 | 保留思考 |
 | --- | --- | --- | --- |
 | 文本翻译、图片翻译、Chat 翻译 | 0.3 | off | 关闭 |
-| Chat 对话、总结、改写 | 0.7 | low | 关闭 |
+| Chat 对话、总结、改写 | 0.7 | low | 开启 |
 | 纯 OCR | 0 | off | 关闭 |
 
-三个宿主共用当前用户的 `%LOCALAPPDATA%\OfficeTranslate\settings.json`。新开关默认关闭，旧配置缺少字段时使用表中默认值。点击「保存」才写入，取消放弃本次修改。设置窗口按已保存的语言显示，下次打开时使用新语言。原有默认服务为 Ollama，界面为简体中文。源语言、目标语言和双语模式沿用会话设置。
+三个宿主共用当前用户的 `%LOCALAPPDATA%\OfficeTranslate\settings.json`。旧配置缺少总开关时默认开启，缺少整个参数组时使用表中默认值。已保存的设置优先。点击「保存」才写入，取消放弃本次修改。设置窗口按已保存的语言显示，下次打开时使用新语言。原有默认服务为 Ollama，界面为简体中文。源语言、目标语言和双语模式沿用会话设置。
 
 ## 2.3.9 安全修复
 
@@ -27,12 +27,12 @@
 
 ```powershell
 ./build.ps1 -Configuration Release
-dotnet test OfficeTranslate.Word.sln -c Release --no-build --no-restore --logger 'trx;LogFileName=parameters-2310.trx' --results-directory TestResults
+dotnet test OfficeTranslate.Word.sln -c Release --no-build --no-restore --logger 'trx;LogFileName=parameters-2311.trx' --results-directory TestResults
 ```
 
 全量测试包含真实窗口、键盘、剪贴板及 Excel COM 集成用例，须在已登录的交互桌面运行。不要通过过滤或跳过测试来声称全量通过。
 
-`VERSION.txt`、三宿主 AssemblyVersion / FileVersion、Core Version 均为 **2.3.10.0**。WiX 的 ProductVersion 和 COM 注册版本由构建脚本读取同一版本文件。
+`VERSION.txt`、三宿主 AssemblyVersion / FileVersion、Core Version 均为 **2.3.11.0**。WiX 的 ProductVersion 和 COM 注册版本由构建脚本读取同一版本文件。
 
 ## 功能使用
 

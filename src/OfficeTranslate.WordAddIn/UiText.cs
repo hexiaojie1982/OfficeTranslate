@@ -30,11 +30,11 @@ namespace OfficeTranslate.WordAddIn
             ["FunctionEffort"] = new[] { "推理强度", "推理強度", "추론 강도", "推論強度", "Reasoning effort" },
             ["FunctionPreserve"] = new[] { "保留思考", "保留思考", "사고 과정 유지", "思考を保持", "Preserve thinking" },
             ["FunctionChangelog"] = new[] {
-                "OfficeTranslate 2.3.10.0\r\n• 内网 vLLM / LiteLLM 可分别设置翻译、Chat 和 OCR 的请求参数。默认关闭。\r\n\r\n",
-                "OfficeTranslate 2.3.10.0\r\n• 內網 vLLM / LiteLLM 可分別設定翻譯、Chat 和 OCR 的請求參數。預設關閉。\r\n\r\n",
-                "OfficeTranslate 2.3.10.0\r\n• 인트라넷 vLLM / LiteLLM에서 번역, Chat, OCR 요청 매개변수를 각각 설정할 수 있습니다. 기본값은 꺼짐입니다.\r\n\r\n",
-                "OfficeTranslate 2.3.10.0\r\n• イントラネットの vLLM / LiteLLM で翻訳、Chat、OCR のリクエストパラメーターを個別に設定できます。既定はオフです。\r\n\r\n",
-                "OfficeTranslate 2.3.10.0\r\n• Set separate request parameters for translation, Chat and OCR on intranet vLLM / LiteLLM services. Off by default.\r\n\r\n" },
+                "OfficeTranslate 2.3.11.0\r\n• 内网 vLLM / LiteLLM 可分别设置翻译、Chat 和 OCR 的请求参数。默认开启。\r\n\r\n",
+                "OfficeTranslate 2.3.11.0\r\n• 內網 vLLM / LiteLLM 可分別設定翻譯、Chat 和 OCR 的請求參數。預設開啟。\r\n\r\n",
+                "OfficeTranslate 2.3.11.0\r\n• 인트라넷 vLLM / LiteLLM에서 번역, Chat, OCR 요청 매개변수를 각각 설정할 수 있습니다. 기본값은 켜짐입니다.\r\n\r\n",
+                "OfficeTranslate 2.3.11.0\r\n• イントラネットの vLLM / LiteLLM で翻訳、Chat、OCR のリクエストパラメーターを個別に設定できます。既定はオンです。\r\n\r\n",
+                "OfficeTranslate 2.3.11.0\r\n• Set separate request parameters for translation, Chat and OCR on intranet vLLM / LiteLLM services. On by default.\r\n\r\n" },
             ["SecurityChangelog"] = new[] {
                 "OfficeTranslate 2.3.9.0\r\n• Excel 翻译按字面文本写回，防止公式注入。\r\n• Chat 与图片响应增加大小上限，图片区域最多保留 512 条，超出标记待检查。\r\n• 公网 HTTP 发送 API Key 前保存设置需确认；图片写回逐条检查取消。\r\n\r\n",
                 "OfficeTranslate 2.3.9.0\r\n• Excel 翻譯以字面文字寫回，防止公式注入。\r\n• Chat 與圖片回應增加大小上限，圖片區域最多保留 512 條，超出標記待檢查。\r\n• 公網 HTTP 傳送 API Key 前儲存設定需確認；圖片寫回逐條檢查取消。\r\n\r\n",
