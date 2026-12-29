@@ -307,12 +307,14 @@ namespace OfficeTranslate.Core
 
             var prompt = GetPromptDescriptor(settings, sourceLanguage, PromptMode.Direct);
             var response = await SendTranslationRequestAsync(text, prompt, settings, token).ConfigureAwait(false);
-            var translated = response.Content;
+            var translated = StripTranslationPrefix(response.Content);
             // A response cut off by the output token limit is never treated as a
             // complete translation; the strict retry below uses an expanded budget.
-            if (!response.Truncated && !IsPromptEcho(text, translated, settings) &&
-                IsCompleteTranslation(text, translated, settings))
-                return TranslationResult.Translated(translated);
+            if (!response.Truncated && !IsPromptEcho(text, translated, settings))
+            {
+                var accepted = AcceptTranslation(text, translated, settings);
+                if (accepted != null) return accepted;
+            }
             return await RetryUnchangedChunkAsync(text, protectedText, sourceLanguage, settings, token).ConfigureAwait(false);
         }
 
@@ -322,16 +324,19 @@ namespace OfficeTranslate.Core
             // translating dozens of tiny pieces. Protected foreign terms are then verified in order.
             var directPrompt = GetPromptDescriptor(settings, sourceLanguage, PromptMode.Direct);
             var directResponse = await SendTranslationRequestAsync(original, directPrompt, settings, token).ConfigureAwait(false);
-            var direct = directResponse.Content;
+            var direct = StripTranslationPrefix(directResponse.Content);
             if (!directResponse.Truncated && !IsPromptEcho(original, direct, settings) &&
-                IsCompleteTranslation(original, direct, settings) && protectedText.PreservesProtectedSegmentsInOrder(direct))
-                return TranslationResult.Translated(direct);
+                protectedText.PreservesProtectedSegmentsInOrder(direct))
+            {
+                var accepted = AcceptTranslation(original, direct, settings);
+                if (accepted != null) return accepted;
+            }
 
             // Retry at most once. The fallback protects foreign terms with placeholders while still
             // translating the whole paragraph, so it keeps context without multiplying API calls.
             var protectedPrompt = GetPromptDescriptor(settings, sourceLanguage, PromptMode.Protected);
             var protectedResponse = await SendTranslationRequestAsync(protectedText.Text, protectedPrompt, settings, token, true).ConfigureAwait(false);
-            var protectedResult = protectedResponse.Content;
+            var protectedResult = StripTranslationPrefix(protectedResponse.Content);
             if (IsPromptEcho(original, protectedResult, settings))
                 return TranslationResult.Unchanged(original, promptEchoReviews: 1);
             if (!protectedResponse.Truncated && !string.IsNullOrWhiteSpace(protectedResult))
@@ -339,8 +344,8 @@ namespace OfficeTranslate.Core
                 try
                 {
                     var restored = protectedText.Restore(protectedResult, NeedsCjkLoanwordSpacing(settings));
-                    if (IsCompleteTranslation(original, restored, settings))
-                        return TranslationResult.Translated(restored);
+                    var accepted = AcceptTranslation(original, restored, settings);
+                    if (accepted != null) return accepted;
                 }
                 catch (ProtectedContentException) { }
             }
@@ -402,9 +407,11 @@ namespace OfficeTranslate.Core
         {
             var strictPrompt = GetPromptDescriptor(settings, sourceLanguage, PromptMode.Strict);
             var response = await SendTranslationRequestAsync(protectedText.Text, strictPrompt, settings, token, true).ConfigureAwait(false);
-            var retried = response.Content;
-            if (string.IsNullOrWhiteSpace(retried))
+            if (string.IsNullOrWhiteSpace(response.Content))
                 throw new EmptyTranslationResponseException();
+            var retried = StripTranslationPrefix(response.Content);
+            if (string.IsNullOrWhiteSpace(retried))
+                return TranslationResult.Unchanged(original);
             if (IsPromptEcho(original, retried, settings))
                 return TranslationResult.Unchanged(original, promptEchoReviews: 1);
             string restored;
@@ -418,9 +425,8 @@ namespace OfficeTranslate.Core
             }
             // Even the expanded output budget can be exhausted by a very long chunk.
             // Never write back a truncated translation as if it were complete.
-            return !response.Truncated && IsCompleteTranslation(original, restored, settings)
-                ? TranslationResult.Translated(restored)
-                : TranslationResult.Unchanged(original);
+            if (response.Truncated) return TranslationResult.Unchanged(original);
+            return AcceptTranslation(original, restored, settings) ?? TranslationResult.Unchanged(original);
         }
 
         private async Task<ModelResponse> SendTranslationRequestAsync(string text, PromptDescriptor prompt, TranslationSettings settings, CancellationToken token, bool expandedOutputBudget = false)
@@ -689,6 +695,42 @@ namespace OfficeTranslate.Core
         private static readonly Regex TranslationTopic = new Regex(
             @"翻[译譯]|译文|譯文|翻訳|번역|\btranslat\w*\b|\btradu\w*\b|übersetz",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly Regex TranslationLabel = new Regex(
+            @"(?:翻[译譯](?:结果|結果)?|[译譯]文|translation(?: result)?|translated text|翻訳結果|訳文|번역 결과|번역문)\s*[:：]\s*",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static readonly Regex SourcePreamble = new Regex(
+            @"^\s*(?:(?<dialogue>用户提供的?原文[为是]|用戶提供的?原文[為是])|原文\s*[:：])\s*[:：]?\s*" +
+            @"(?:“[^”]*”|「[^」]*」|""[^""]*"")?");
+
+        private static string StripTranslationPrefix(string candidate)
+        {
+            // Skip quoted source text before looking for the label, even if the quote contains one.
+            var preamble = SourcePreamble.Match(candidate);
+            var label = TranslationLabel.Match(candidate, preamble.Length);
+            if (!label.Success)
+                return preamble.Groups["dialogue"].Success ? string.Empty : candidate;
+            if (!preamble.Success && label.Index != 0 && !string.IsNullOrWhiteSpace(candidate.Substring(0, label.Index)))
+                return candidate;
+
+            return candidate.Substring(label.Index + label.Length).TrimEnd();
+        }
+
+        private static TranslationResult? AcceptTranslation(string source, string candidate, TranslationSettings settings)
+        {
+            // A short term followed by a gloss can legitimately remain in the source language.
+            // Only this format can bypass the unchanged-text and target-script checks.
+            var term = source.Trim();
+            var output = candidate.Trim();
+            if (output.Length > term.Length && output.StartsWith(term, StringComparison.Ordinal) &&
+                !Regex.IsMatch(term, @"[\r\n。！？!?；;，,]|[.](?:\s|$)") &&
+                term.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length <= 3 &&
+                Regex.IsMatch(output.Substring(term.Length), @"^\s*(?:（[^（）\r\n]+）|\([^()\r\n]+\))$"))
+                return TranslationResult.Translated(source);
+
+            return IsCompleteTranslation(source, candidate, settings) ? TranslationResult.Translated(candidate) : null;
+        }
 
         private static bool IsPromptEcho(string source, string candidate, TranslationSettings settings)
         {

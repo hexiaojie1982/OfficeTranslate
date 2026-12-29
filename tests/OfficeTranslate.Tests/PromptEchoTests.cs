@@ -135,6 +135,98 @@ namespace OfficeTranslate.Tests
         }
 
         [DataTestMethod]
+        [DataRow("W/Bond", "W/Bond（金线键合/线焊）", "W/Bond")]
+        [DataRow("W/Bond", "  W/Bond (金线键合)  ", "W/Bond")]
+        [DataRow("TEST", "用户提供原文为“TEST” 翻译结果：测试", "测试")]
+        [DataRow("TEST", "用户提供的原文是：TEST\n译文: 测试", "测试")]
+        [DataRow("Translation: TEST", "用户提供原文为“Translation: TEST” 翻译结果：测试", "测试")]
+        [DataRow("TEST", "原文：TEST 译文：测试", "测试")]
+        [DataRow("TEST", "翻译结果：测试", "测试")]
+        [DataRow("TEST", "译文: 测试", "测试")]
+        [DataRow("TEST", "  Translation: Test (测试)", "Test (测试)")]
+        [DataRow("TEST", "TRANSLATION RESULT：测试", "测试")]
+        [DataRow("TEST", "翻譯結果：測試", "測試")]
+        [DataRow("TEST", "测试（试验）", "测试（试验）")]
+        [DataRow("TEST", "测试 (试验)", "测试 (试验)")]
+        [DataRow("TEST", "测试（试验）完成。", "测试（试验）完成。")]
+        [DataRow("TEST", "测试报告中的译文：测试", "测试报告中的译文：测试")]
+        [DataRow("Original: TEST", "原文：测试", "原文：测试")]
+        [DataRow("The test was successful", "The test was successful (测试成功)", "The test was successful (测试成功)")]
+        [DataRow("The test passed.", "测试通过了。", "测试通过了。")]
+        [DataRow("The test passed.", "The test passed.（测试通过了。）", "The test passed.（测试通过了。）")]
+        [DataRow("W/Bond", "W/Bond（金线键合）和线焊", "W/Bond（金线键合）和线焊")]
+        public async Task CleansOnlyModelAddedOutputFormatting(string source, string reply, string expected)
+        {
+            var handler = new Handler { Reply = _ => reply };
+            using (var client = new TranslationClient(handler))
+            {
+                var settings = Settings();
+                var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                Assert.AreEqual(expected, result.Text);
+                Assert.IsFalse(result.NeedsReview);
+                var cached = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                Assert.AreEqual(expected, cached.Text);
+                Assert.IsTrue(cached.FromCache);
+                CollectionAssert.AreEqual(new[] { source }, handler.Inputs);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("PKG 设备正常", 1)]
+        [DataRow("设备正常", 2)]
+        public async Task CleansMixedLanguageOutputBeforeCheckingProtectedTerms(string firstBody, int expectedCalls)
+        {
+            const string source = "PKG 장비 정상";
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count == 1
+                ? "用户提供原文为“" + source + "” 翻译结果：" + firstBody
+                : "译文：" + handler.Inputs[1].Replace("장비 정상", "设备正常");
+            var settings = Settings();
+            settings.SourceLanguage = "韩语";
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                Assert.AreEqual("PKG 设备正常", result.Text);
+                Assert.IsFalse(result.NeedsReview);
+                Assert.AreEqual(expectedCalls, handler.Inputs.Count);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("翻译结果： ")]
+        [DataRow("译文：只输出完整译文")]
+        [DataRow("用户提供原文为“TEST”")]
+        [DataRow("TEST")]
+        public async Task InvalidOutputRetriesWithCleanup(string firstReply)
+        {
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count == 1 ? firstReply : "Translation: 测试";
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync("TEST", Settings(), CancellationToken.None);
+                Assert.AreEqual("测试", result.Text);
+                Assert.IsFalse(result.NeedsReview);
+                CollectionAssert.AreEqual(new[] { "TEST", "TEST" }, handler.Inputs);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("译文：")]
+        [DataRow("Translation: Output only the translation.")]
+        public async Task RepeatedInvalidOutputKeepsOriginalForReview(string reply)
+        {
+            var handler = new Handler { Reply = _ => reply };
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync("TEST", Settings(), CancellationToken.None);
+                Assert.AreEqual("TEST", result.Text);
+                Assert.IsTrue(result.NeedsReview);
+                Assert.IsFalse(result.Changed);
+                CollectionAssert.AreEqual(new[] { "TEST", "TEST" }, handler.Inputs);
+            }
+        }
+
+        [DataTestMethod]
         [DataRow("你是专业翻译。")]
         [DataRow("标题\n只输出完整译文，不解释。")]
         [DataRow("请翻译成简体中文。")]

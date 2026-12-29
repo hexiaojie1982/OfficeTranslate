@@ -1,6 +1,6 @@
 # OfficeTranslate 应用说明
 
-当前开发版本 **2.3.13.0**，分支 `fix/security-audit-findings`。
+当前开发版本 **2.3.14.0**，分支 `fix/security-audit-findings`。
 
 ## 分功能参数
 
@@ -32,7 +32,7 @@ dotnet test OfficeTranslate.Word.sln -c Release --no-build --no-restore --logger
 
 全量测试包含真实窗口、键盘、剪贴板及 Excel COM 集成用例，须在已登录的交互桌面运行。不要通过过滤或跳过测试来声称全量通过。
 
-`VERSION.txt`、三宿主 AssemblyVersion / FileVersion、Core Version 均为 **2.3.13.0**。WiX 的 ProductVersion 和 COM 注册版本由构建脚本读取同一版本文件。
+`VERSION.txt`、三宿主 AssemblyVersion / FileVersion、Core Version 均为 **2.3.14.0**。WiX 的 ProductVersion 和 COM 注册版本由构建脚本读取同一版本文件。
 
 ## 功能使用
 
