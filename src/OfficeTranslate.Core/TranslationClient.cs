@@ -77,7 +77,8 @@ namespace OfficeTranslate.Core
             if (TranslationSessionCache.TryGet(cacheKey, out var cached))
                 return TranslationResult.Cached(cached);
 
-            var chunks = SplitTranslatableRuns(text, settings);
+            var glossary = new TextGlossary(settings.Glossary);
+            var chunks = SplitTranslatableRuns(text, settings, glossary);
             var output = new StringBuilder();
             var anyChanged = false;
             var anyTranslated = false;
@@ -89,7 +90,7 @@ namespace OfficeTranslate.Core
             foreach (var chunk in chunks)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var result = await TranslateChunkAsync(chunk.Text, chunk.SourceLanguage, settings, cancellationToken).ConfigureAwait(false);
+                var result = await TranslateChunkAsync(chunk.Text, chunk.SourceLanguage, settings, glossary, cancellationToken).ConfigureAwait(false);
                 output.Append(result.Text);
                 anyChanged |= result.Changed;
                 anyTranslated |= !result.SkippedNoSource;
@@ -296,10 +297,14 @@ namespace OfficeTranslate.Core
             }
         }
 
-        private async Task<TranslationResult> TranslateChunkAsync(string text, string? sourceLanguage, TranslationSettings settings, CancellationToken token)
+        private async Task<TranslationResult> TranslateChunkAsync(string text, string? sourceLanguage, TranslationSettings settings,
+            TextGlossary glossary, CancellationToken token)
         {
             if (sourceLanguage == null || !HasLetters(text)) return TranslationResult.Skipped(text);
-            var protectedText = SourceLanguageProtector.Protect(text, settings.SourceLanguage);
+            var terms = glossary.MatchTerms(text);
+            var protectedText = SourceLanguageProtector.Protect(text, settings.SourceLanguage, terms);
+            if (protectedText.HasGlossaryTerms)
+                return await TranslateGlossaryChunkAsync(protectedText, sourceLanguage, settings, token).ConfigureAwait(false);
             if (protectedText.IsFullyProtected) return TranslationResult.Skipped(text);
 
             if (protectedText.HasProtectedSegments)
@@ -316,6 +321,38 @@ namespace OfficeTranslate.Core
                 if (accepted != null) return accepted;
             }
             return await RetryUnchangedChunkAsync(text, protectedText, sourceLanguage, settings, token).ConfigureAwait(false);
+        }
+
+        private async Task<TranslationResult> TranslateGlossaryChunkAsync(ProtectedTranslationText text, string sourceLanguage,
+            TranslationSettings settings, CancellationToken token)
+        {
+            // Validate only the surrounding prose. The target can use a different script,
+            // look like a translation label, or itself be another glossary source.
+            var source = text.RestoreOriginal(omitGlossary: true);
+            var local = text.RestoreOriginal(omitGlossary: false);
+            if (!HasLetters(source) || SourceLanguageProtector.Protect(source, settings.SourceLanguage).IsFullyProtected)
+                return TranslationResult.Translated(local);
+
+            var prompt = GetPromptDescriptor(settings, sourceLanguage, PromptMode.Protected);
+            var spacing = NeedsCjkLoanwordSpacing(settings);
+            var echo = false;
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                var response = await SendTranslationRequestAsync(text.Text, prompt, settings, token, attempt > 0).ConfigureAwait(false);
+                var candidate = StripTranslationPrefix(response.Content);
+                echo = IsPromptEcho(text.OriginalText, candidate, settings);
+                if (echo || response.Truncated || string.IsNullOrWhiteSpace(candidate)) continue;
+                try
+                {
+                    var restored = text.RestoreProtectedText(candidate, spacing);
+                    var prose = text.ApplyGlossary(restored, false, omitGlossary: true);
+                    if (IsCompleteTranslation(source, prose, settings))
+                        return TranslationResult.Translated(text.ApplyGlossary(restored, spacing));
+                }
+                catch (ProtectedContentException) { }
+            }
+            // Keep the local terms even if the model failed to translate the rest.
+            return TranslationResult.Translated(local, needsReview: true, promptEchoReviews: echo ? 1 : 0);
         }
 
         private async Task<TranslationResult> TranslateMixedLanguageChunkAsync(string original, ProtectedTranslationText protectedText, string sourceLanguage, TranslationSettings settings, CancellationToken token)
@@ -371,6 +408,7 @@ namespace OfficeTranslate.Core
             var translated = 0;
             var review = 0;
             var echoReviews = 0;
+            var glossary = new TextGlossary(settings.Glossary);
             for (var i = 0; i < parts.Length; i++)
             {
                 token.ThrowIfCancellationRequested();
@@ -382,7 +420,7 @@ namespace OfficeTranslate.Core
                 while (end > start && char.IsWhiteSpace(part[end - 1])) end--;
                 var paragraph = part.Substring(start, end - start);
                 TranslationResult result;
-                try { result = await TranslateChunkAsync(paragraph, settings.SourceLanguage, settings, token).ConfigureAwait(false); }
+                try { result = await TranslateChunkAsync(paragraph, settings.SourceLanguage, settings, glossary, token).ConfigureAwait(false); }
                 catch (EmptyTranslationResponseException)
                 {
                     // Keep a locally invalid paragraph, not an entire otherwise
@@ -870,7 +908,7 @@ namespace OfficeTranslate.Core
             if (SourceLanguageProtector.IsAutomatic(s.SourceLanguage))
             {
                 var automaticProtection = protectedPlaceholders
-                    ? "形如 ⟦OT_KEEP_0001⟧ 的内容代表受保护的换行或版式标记，必须原样、按原顺序和原位置保留。"
+                    ? "形如 ⟦OT_KEEP_0001⟧ 的内容代表受保护的术语、换行或版式标记，必须原样、按原顺序和原位置保留。"
                     : string.Empty;
                 return $"你是专业翻译。将输入中的{sourceLanguage}内容翻译成{s.TargetLanguage}。{automaticProtection}{targetOutput}只输出译文，不解释，不添加标题；保留换行、编号和占位符。{spacing}{s.CustomInstructions}{glossary}";
             }
@@ -958,7 +996,7 @@ namespace OfficeTranslate.Core
         // Keep adjacent prose together for context. A skipped paragraph and its
         // surrounding separators must never be rewritten by the model.
         private static IEnumerable<(string Text, string? SourceLanguage)> SplitTranslatableRuns(
-            string text, TranslationSettings settings)
+            string text, TranslationSettings settings, TextGlossary glossary)
         {
             var automatic = SourceLanguageProtector.IsAutomatic(settings.SourceLanguage);
             var parts = ParagraphSeparators.Split(text);
@@ -968,16 +1006,17 @@ namespace OfficeTranslate.Core
             {
                 var language = automatic ? SourceLanguageProtector.DetectSourceLanguage(parts[i])
                     : HasLetters(parts[i]) ? settings.SourceLanguage : null;
-                if (run.Length > 0 && language != runLanguage)
+                var wholeTerm = language != null && glossary.TargetFor(parts[i].Trim()) != null;
+                if (run.Length > 0 && (language != runLanguage || wholeTerm))
                 {
-                    foreach (var chunk in Split(run.ToString(), settings.MaxCharactersPerChunk))
+                    foreach (var chunk in Split(run.ToString(), settings.MaxCharactersPerChunk, glossary))
                         yield return (chunk, runLanguage);
                     run.Clear();
                 }
                 if (i > 0 && run.Length == 0) yield return (parts[i - 1], null);
-                if (language == null)
+                if (language == null || wholeTerm)
                 {
-                    yield return (parts[i], null);
+                    yield return (parts[i], language);
                     continue;
                 }
                 runLanguage = language;
@@ -985,12 +1024,13 @@ namespace OfficeTranslate.Core
                 run.Append(parts[i]);
             }
             if (run.Length > 0)
-                foreach (var chunk in Split(run.ToString(), settings.MaxCharactersPerChunk))
+                foreach (var chunk in Split(run.ToString(), settings.MaxCharactersPerChunk, glossary))
                     yield return (chunk, runLanguage);
         }
 
-        private static IEnumerable<string> Split(string text, int max)
+        private static IEnumerable<string> Split(string text, int max, TextGlossary glossary)
         {
+            var terms = text.Length > max ? glossary.MatchTerms(text) : null;
             var position = 0;
             while (position < text.Length)
             {
@@ -999,6 +1039,15 @@ namespace OfficeTranslate.Core
                 {
                     var breakAt = text.LastIndexOfAny(new[] { '\n', '。', '.', '！', '？' }, position + length - 1, length);
                     if (breakAt >= position + max / 2) length = breakAt - position + 1;
+                    // A glossary match must stay intact across the normal chunk boundary.
+                    if (terms != null)
+                    {
+                        foreach (var term in terms)
+                        {
+                            if (term.Key < position + length && term.Key + term.Value.Length > position + length)
+                                length = term.Key == position ? term.Value.Length : term.Key - position;
+                        }
+                    }
                 }
                 yield return text.Substring(position, length);
                 position += length;

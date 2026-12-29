@@ -42,6 +42,107 @@ namespace OfficeTranslate.Tests
             TargetLanguage = "简体中文"
         };
 
+        [DataTestMethod]
+        [DataRow("모바일", "Mobile")]
+        [DataRow("모듈", "Module")]
+        public async Task WholeGlossaryTermBypassesProvider(string source, string target)
+        {
+            var handler = new Handler { Reply = _ => target };
+            var settings = Settings();
+            settings.SourceLanguage = "韩语";
+            settings.Glossary = "모바일 = Mobile\r\n모듈=Module";
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                Assert.AreEqual(target, result.Text);
+                Assert.IsTrue(result.Changed);
+                Assert.IsFalse(result.NeedsReview);
+                Assert.AreEqual(0, handler.Inputs.Count);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("모바일", "Mobile")]
+        [DataRow("모듈", "Module")]
+        public async Task GlossaryTermInsideKoreanSentenceSurvivesTranslation(string source, string target)
+        {
+            var handler = new Handler { Reply = _ => "译文：请检查" + source + "。" };
+            var settings = Settings();
+            settings.SourceLanguage = "韩语";
+            settings.Glossary = "모바일=Mobile\n모듈=Module";
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync("이 " + source + "을 확인하세요.", settings, CancellationToken.None);
+                Assert.AreEqual("请检查" + target + "。", result.Text);
+                Assert.IsFalse(result.NeedsReview);
+                CollectionAssert.AreEqual(new[] { "이 ⟦OT_KEEP_0001⟧을 확인하세요." }, handler.Inputs);
+            }
+        }
+
+        [TestMethod]
+        public async Task GlossaryTermsKeepParagraphSeparatorsAndFormattedRunLengths()
+        {
+            var handler = new Handler { Reply = _ => "译文：请检查⟦OT_KEEP_0001⟧和⟦OT_KEEP_0002⟧。" };
+            var settings = Settings();
+            settings.Glossary = "모바일=Mobile\n모듈=Module";
+            const string heading = " 모바일\r\n모듈\v";
+            var content = new FormattedText(heading + "모듈과 모듈을 확인하세요.");
+            var spans = new List<(int, int)>();
+            content.AddRun(heading.Length, (start, length) => spans.Add((start, length)));
+            content.AddRun(content.Text.Length, (start, length) => spans.Add((start, length)));
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await content.TranslateAsync((text, token) =>
+                    client.TranslateDetailedAsync(text, settings, token), CancellationToken.None);
+                Assert.AreEqual(" Mobile\r\nModule\v请检查Module和Module。", result.Text);
+                Assert.IsFalse(result.NeedsReview);
+                Assert.AreEqual(1, handler.Prompts.Count);
+                AssertPair(handler.Prompts[0], "韩语", "简体中文");
+                content.Apply(result, result.Text.Length);
+                CollectionAssert.AreEqual(new[] { (0, 16), (16, 17) }, spans);
+            }
+        }
+
+        [TestMethod]
+        public async Task GlossaryTermsSurviveRepeatedPromptEchoWithoutCachingUntranslatedProse()
+        {
+            var handler = new Handler();
+            var settings = Settings();
+            settings.SourceLanguage = "韩语";
+            settings.Glossary = "모바일=Mobile\n모듈=Module";
+            using (var client = new TranslationClient(handler))
+            {
+                for (var run = 1; run <= 2; run++)
+                {
+                    var result = await client.TranslateDetailedAsync("모바일 모듈을 확인하세요.", settings, CancellationToken.None);
+                    Assert.AreEqual("Mobile Module을 확인하세요.", result.Text);
+                    Assert.IsTrue(result.Changed && result.NeedsReview);
+                    Assert.IsFalse(result.FromCache);
+                    Assert.AreEqual(1, result.PromptEchoReviews);
+                    Assert.AreEqual(run * 2, handler.Inputs.Count);
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task GlossaryTermAcrossChunkBoundaryIsKeptIntact()
+        {
+            // A long chunk needs at least twelve target-script letters to pass completeness checks.
+            const string translated = "请检查今天的会议记录和报告";
+            var handler = new Handler { Reply = _ => "译文：" + translated };
+            var settings = Settings();
+            settings.SourceLanguage = "韩语";
+            settings.MaxCharactersPerChunk = 500;
+            settings.Glossary = "모바일=Mobile";
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync(new string('가', 499) + "모바일", settings, CancellationToken.None);
+                Assert.AreEqual(translated + "Mobile", result.Text);
+                Assert.IsFalse(result.NeedsReview);
+                CollectionAssert.AreEqual(new[] { new string('가', 499) }, handler.Inputs);
+            }
+        }
+
         [TestMethod]
         public async Task ShortFormattedRuns_KeepSymbolsAndWhitespace_RetryEchoAndCleanLabels()
         {
