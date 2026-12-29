@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net48</TargetFramework><OutputType>Library</OutputType><UseWindowsForms>true</UseWindowsForms><LangVersion>latest</LangVersion><Nullable>enable</Nullable><AssemblyName>OfficeTranslate.ExcelAddIn</AssemblyName><RootNamespace>OfficeTranslate.ExcelAddIn</RootNamespace><GenerateAssemblyInfo>false</GenerateAssemblyInfo></PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\OfficeTranslate.AddInShared\ShapeTextFormatting.cs" Link="Shared\ShapeTextFormatting.cs" />
     <Compile Include="..\OfficeTranslate.AddInShared\AddIn.Chat.cs" Link="Shared\AddIn.Chat.cs" />
     <Compile Include="..\OfficeTranslate.WordAddIn\DocumentChatPane.cs" Link="Shared\DocumentChatPane.cs" />
     <Compile Include="..\OfficeTranslate.WordAddIn\ChatHistoryForm.cs" Link="Shared\ChatHistoryForm.cs" />

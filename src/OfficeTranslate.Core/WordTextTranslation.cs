@@ -8,9 +8,12 @@ namespace OfficeTranslate.Core
     // Text is a snapshot; the write delegate is invoked only on the Office STA.
     internal sealed class WordTextTarget
     {
-        public WordTextTarget(string text, Action<string> write) { Text = text; Write = write; }
-        public string Text { get; }
-        public Action<string> Write { get; }
+        public WordTextTarget(string text, Action<string> write)
+            : this(new FormattedText(text), result => write(result.Text.TrimEnd('\r', '\a'))) { }
+        public WordTextTarget(FormattedText content, Action<TranslationResult> write)
+        { Content = content; Write = write; }
+        public FormattedText Content { get; }
+        public Action<TranslationResult> Write { get; }
     }
 
     internal static class WordTextTranslation
@@ -40,11 +43,11 @@ namespace OfficeTranslate.Core
                     workToken.ThrowIfCancellationRequested();
                     try
                     {
-                        var text = targets[index].Text;
+                        var text = targets[index].Content.Text;
                         var hasText = false;
                         foreach (var c in text) if (char.IsLetterOrDigit(c)) { hasText = true; break; }
                         var result = hasText
-                            ? await translate(text, workToken).ConfigureAwait(false)
+                            ? await targets[index].Content.TranslateAsync(translate, workToken).ConfigureAwait(false)
                             : TranslationResult.Skipped(text);
                         workToken.ThrowIfCancellationRequested();
                         return new Outcome(result, null);
@@ -76,7 +79,7 @@ namespace OfficeTranslate.Core
                                     progress(formatProgress("TextWriting", currentIndex + 1, targets.Count));
                                     // A progress subscriber can cancel synchronously too.
                                     token.ThrowIfCancellationRequested();
-                                    try { targets[currentIndex].Write(result.Text.TrimEnd('\r', '\a')); }
+                                    try { targets[currentIndex].Write(result); }
                                     catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
                                     {
                                         summary.RecordTextFailure(currentIndex + 1, true, ex);

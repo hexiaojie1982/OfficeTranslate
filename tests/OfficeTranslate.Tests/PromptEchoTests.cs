@@ -42,6 +42,51 @@ namespace OfficeTranslate.Tests
             TargetLanguage = "简体中文"
         };
 
+        [TestMethod]
+        public async Task ShortFormattedRuns_KeepSymbolsAndWhitespace_RetryEchoAndCleanLabels()
+        {
+            var handler = new Handler();
+            handler.Reply = prompt => handler.Inputs.Count == 1 ? prompt :
+                handler.Inputs.Count == 2 ? "译文：我" : "OK（好的）";
+            var content = new FormattedText("I  123%\tOK");
+            var spans = new List<(int, int)>();
+            foreach (var end in new[] { 3, 8, 10 })
+                content.AddRun(end, (start, length) => spans.Add((start, length)));
+
+            using (var client = new TranslationClient(handler))
+            {
+                var settings = Settings();
+                var result = await content.TranslateAsync((text, token) =>
+                    client.TranslateDetailedAsync(text, settings, token), CancellationToken.None);
+                CollectionAssert.AreEqual(new[] { "I", "I", "OK" }, handler.Inputs);
+                Assert.AreEqual("我  123%\tOK", result.Text);
+                Assert.IsTrue(result.Changed);
+                Assert.IsFalse(result.NeedsReview);
+                content.Apply(result, result.Text.Length);
+                CollectionAssert.AreEqual(new[] { (0, 3), (3, 5), (8, 2) }, spans);
+            }
+        }
+
+        [TestMethod]
+        public async Task ShortFormattedRuns_KeepRepeatedEchoSourceAndReportPartialReview()
+        {
+            var handler = new Handler { Reply = prompt => prompt };
+            var content = new FormattedText("I go");
+            content.AddRun(2, (start, length) => { });
+            content.AddRun(4, (start, length) => { });
+            using (var client = new TranslationClient(handler))
+            {
+                var settings = Settings();
+                handler.Reply = prompt => handler.Inputs.Count <= 2 ? prompt : "去";
+                var result = await content.TranslateAsync((text, token) =>
+                    client.TranslateDetailedAsync(text, settings, token), CancellationToken.None);
+                Assert.AreEqual("I 去", result.Text);
+                Assert.IsTrue(result.Changed);
+                Assert.IsTrue(result.NeedsReview);
+                Assert.AreEqual(1, result.PromptEchoReviews);
+            }
+        }
+
         [DataTestMethod]
         [DataRow("오늘 회의는 오후 세 시에 시작합니다.", "韩语", "简体中文", "今天的会议下午三点开始。")]
         [DataRow("会议下午三点开始。", "简体中文", "英语", "The meeting starts at three.")]

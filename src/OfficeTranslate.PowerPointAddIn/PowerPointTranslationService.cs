@@ -1,6 +1,7 @@
 using Office = Microsoft.Office.Core;
 using PowerPoint = Microsoft.Office.Interop.PowerPoint;
 using OfficeTranslate.Core;
+using OfficeTranslate.AddInShared;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -44,23 +45,23 @@ namespace OfficeTranslate.PowerPointAddIn
                 {
                     token.ThrowIfCancellationRequested();
                     progress($"OfficeTranslate：正在翻译 {i + 1}/{total}");
-                    var result = await client.TranslateDetailedAsync(targets[i].Text, settings, token);
+                    var target = targets[i];
+                    var result = await target.Content.TranslateAsync(
+                        (text, cancellation) => client.TranslateDetailedAsync(text, settings, cancellation), token);
                     token.ThrowIfCancellationRequested();
                     if (result.Changed)
                     {
-                        var translated = result.Text.TrimEnd('\r', '\n');
                         // M2: the writeback touches the PowerPoint object
                         // model, so it runs on the Office UI (STA) thread
                         // explicitly instead of on whatever thread the network
                         // await resumed on.
-                        var target = targets[i];
                         await ui.InvokeAsync(() =>
                         {
                             // N3: re-check inside the queued UI callback. The
                             // token may have been cancelled after the
                             // pre-queue check but before this callback ran.
                             token.ThrowIfCancellationRequested();
-                            target.Write(settings.BilingualMode ? target.Text + "\r" + translated : translated);
+                            target.Write(result, settings.BilingualMode);
                         });
                     }
                     summary.Record(result);
@@ -563,7 +564,7 @@ namespace OfficeTranslate.PowerPointAddIn
                     }
                 }
                 catch (COMException) { }
-                AddRange(selection.TextRange, result); return result;
+                AddRange(selection.TextRange2, result); return result;
             }
             if (selection.Type == PowerPoint.PpSelectionType.ppSelectionShapes)
             {
@@ -637,27 +638,32 @@ namespace OfficeTranslate.PowerPointAddIn
                 return;
             }
             if (shape.HasTextFrame == Office.MsoTriState.msoTrue && shape.TextFrame.HasText == Office.MsoTriState.msoTrue)
-                AddRange(shape.TextFrame.TextRange, result);
-        }
-
-        private static void AddRange(PowerPoint.TextRange range, List<Target> result)
-        {
-            var text = range.Text?.TrimEnd('\r', '\n') ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(text, value => range.Text = value));
+                AddRange(shape.TextFrame2.TextRange, result);
         }
 
         private static void AddRange(Office.TextRange2 range, List<Target> result)
         {
             var text = range.Text?.TrimEnd('\r', '\n') ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(text, value => range.Text = value));
+            if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(range, text));
         }
 
         private sealed class Target
         {
-            private readonly Action<string> _write;
-            public Target(string text, Action<string> write) { Text = text; _write = write; }
-            public string Text { get; }
-            public void Write(string value) => _write(value);
+            private readonly Office.TextRange2 _range;
+            public Target(Office.TextRange2 range, string text)
+            {
+                _range = range;
+                Content = ShapeTextFormatting.Capture(range, text);
+            }
+            public FormattedText Content { get; }
+            public string Text => Content.Text;
+            public void Write(TranslationResult result, bool bilingual)
+            {
+                var translated = result.Text.TrimEnd('\r', '\n');
+                var prefix = bilingual ? Text + "\r" : "";
+                _range.Text = prefix + translated;
+                Content.Apply(result, translated.Length, prefix.Length);
+            }
         }
     }
 }

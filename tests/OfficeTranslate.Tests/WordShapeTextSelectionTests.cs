@@ -3,6 +3,9 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using OfficeTranslate.Core;
 using System.Runtime.InteropServices;
 using System.Runtime.Remoting.Messaging;
 using System.Runtime.Remoting.Proxies;
@@ -149,7 +152,20 @@ namespace OfficeTranslate.Tests
         private static IList Read(object service) => (IList)Service.GetMethod("ReadSelection", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, null)!;
         private static string Source(object target) => (string)target.GetType().GetProperty("Text")!.GetValue(target)!;
         private static void Write(object target, string translated, bool bilingual = false) =>
-            Service.GetMethod("WriteTarget", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, new[] { target, translated, (object)bilingual });
+            WriteResult(target, TranslationResult.Translated(translated), bilingual);
+
+        private static void WriteResult(object target, TranslationResult result, bool bilingual = false) =>
+            Service.GetMethod("WriteTarget", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, new[] { target, result, (object)bilingual });
+
+        private static async Task TranslateRuns(object target, params string[] translations)
+        {
+            var content = (FormattedText)target.GetType().GetProperty("Content")!.GetValue(target)!;
+            var index = 0;
+            var result = await content.TranslateAsync((text, token) =>
+                Task.FromResult(TranslationResult.Translated(translations[index++])), CancellationToken.None);
+            Assert.AreEqual(translations.Length, index);
+            WriteResult(target, result);
+        }
         private static Type LoadService()
         {
             var configuration = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory).Parent!.Name;
@@ -214,7 +230,7 @@ namespace OfficeTranslate.Tests
         [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]
-        public void MixedRuns_RestoreEachCompleteFontAtProportionalBoundaries(bool shapeSelection)
+        public async Task MixedRuns_RestoreEachCompleteFontAtTranslatedBoundaries(bool shapeSelection)
         {
             var range = new TextRange("A😀cdEFGH\r");
             var red = RunFont(255, 18f, -1, 0, 0, "Arial");
@@ -226,21 +242,21 @@ namespace OfficeTranslate.Tests
             var targets = Read(CreateService(shapeSelection ? new TextRange("") : range,
                 shapeSelection, shapeSelection ? new[] { Shape(range) } : null));
 
-            Write(targets[0]!, "甲😀乙丙丁戊己庚辛壬");
+            await TranslateRuns(targets[0]!, "甲😀", "乙丙丁戊己", "庚辛壬");
 
             Assert.AreEqual(1, range.Writes);
             Assert.AreEqual("甲😀乙丙丁戊己庚辛壬" + (shapeSelection ? "" : "\r"), range.Text);
             Assert.AreEqual(3, range.Applied.Count);
-            Assert.AreEqual((0, 4), (range.Applied[0].Start, range.Applied[0].End));
+            Assert.AreEqual((0, 3), (range.Applied[0].Start, range.Applied[0].End));
             Assert.AreSame(red, range.Applied[0].Font);
-            Assert.AreEqual((4, 6), (range.Applied[1].Start, range.Applied[1].End));
+            Assert.AreEqual((3, 8), (range.Applied[1].Start, range.Applied[1].End));
             Assert.AreSame(blue, range.Applied[1].Font);
-            Assert.AreEqual((6, 11), (range.Applied[2].Start, range.Applied[2].End));
+            Assert.AreEqual((8, 11), (range.Applied[2].Start, range.Applied[2].End));
             Assert.AreSame(green, range.Applied[2].Font);
         }
 
         [TestMethod]
-        public void ShortTranslation_ReservesOneCharacterPerRunWhenPossible()
+        public async Task ShortTranslation_UsesExactRunLengths()
         {
             var range = new TextRange("A long sentence!");
             var first = RunFont(255, 18f, -1, 0, 0, "Arial");
@@ -249,12 +265,12 @@ namespace OfficeTranslate.Tests
             range.Runs.Add((range.Text.Length, last));
             var targets = Read(CreateService(range, false, null));
 
-            Write(targets[0]!, "好！");
+            await TranslateRuns(targets[0]!, "好", "！");
 
             Assert.AreEqual(2, range.Applied.Count);
             Assert.AreEqual((0, 1), (range.Applied[0].Start, range.Applied[0].End));
             Assert.AreSame(first, range.Applied[0].Font);
-            Assert.AreEqual((1, 2), (range.Applied[1].Start, range.Applied[1].End));
+            Assert.AreEqual((1, 3), (range.Applied[1].Start, range.Applied[1].End));
             Assert.AreSame(last, range.Applied[1].Font);
         }
 

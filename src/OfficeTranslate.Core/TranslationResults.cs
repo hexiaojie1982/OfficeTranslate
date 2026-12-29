@@ -10,8 +10,9 @@ namespace OfficeTranslate.Core
     public sealed class TranslationResult
     {
         internal TranslationResult(string text, bool changed, bool fromCache, bool skippedNoSource, bool needsReview,
-            int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0)
+            int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0, int[]? runEnds = null)
         {
+            RunEnds = runEnds;
             Text = text;
             Changed = changed;
             FromCache = fromCache;
@@ -22,6 +23,7 @@ namespace OfficeTranslate.Core
             PromptEchoReviews = promptEchoReviews;
         }
 
+        internal int[]? RunEnds { get; }
         public string Text { get; }
         public bool Changed { get; }
         public bool FromCache { get; }

@@ -2,6 +2,7 @@ using Excel = Microsoft.Office.Interop.Excel;
 using Target = OfficeTranslate.Core.ExcelTextTarget;
 using Office = Microsoft.Office.Core;
 using OfficeTranslate.Core;
+using OfficeTranslate.AddInShared;
 using System;
 using System.Collections.Generic;
 using System.Drawing.Imaging;
@@ -638,12 +639,64 @@ namespace OfficeTranslate.ExcelAddIn
                             // cell; the rest read as empty, so no dedup is needed.
                             // Cells is 1-based relative to the area.
                             var targetCell = (Excel.Range)area.Cells[r + 1, c + 1];
-                            result.Add(new Target(value, (text, bilingual) => { targetCell.Value2 = ExcelCellText.Literal(text); if (bilingual) targetCell.WrapText = true; }));
+                            result.Add(new Target(value, (text, bilingual) =>
+                            {
+                                targetCell.Value2 = ExcelCellText.Literal(text);
+                                if (bilingual) targetCell.WrapText = true;
+                            }, () => CaptureCell(targetCell, value)));
                         }
                     }
             }
             return result;
         }
+
+        private static FormattedText CaptureCell(Excel.Range cell, string value)
+        {
+            var content = new FormattedText(value);
+            if (value.Length == 1 || !IsMixed(cell.Characters[1, value.Length].Font)) return content;
+
+            // Excel has no Runs collection. A mixed font property is null.
+            // Search for the longest uniform prefix without per-character COM calls.
+            for (var start = 0; start < value.Length;)
+            {
+                var low = start + 1;
+                var high = value.Length;
+                while (low < high)
+                {
+                    var mid = low + (high - low + 1) / 2;
+                    if (IsMixed(cell.Characters[start + 1, mid - start].Font)) high = mid - 1;
+                    else low = mid;
+                }
+
+                var font = cell.Characters[start + 1, low - start].Font;
+                var color = font.Color;
+                var size = font.Size;
+                var bold = font.Bold;
+                var name = font.Name;
+                var italic = font.Italic;
+                var underline = font.Underline;
+                var strike = font.Strikethrough;
+                content.AddRun(low, (offset, length) =>
+                {
+                    var target = cell.Characters[offset + 1, length].Font;
+                    target.Name = name;
+                    target.Size = size;
+                    target.Bold = bold;
+                    target.Italic = italic;
+                    target.Underline = underline;
+                    target.Strikethrough = strike;
+                    target.Color = color;
+                });
+                start = low;
+            }
+            return content;
+        }
+
+        private static bool IsMixed(Excel.Font font) =>
+            IsMissing(font.Color) || IsMissing(font.Size) || IsMissing(font.Bold) ||
+            IsMissing(font.Name) || IsMissing(font.Italic) || IsMissing(font.Underline) || IsMissing(font.Strikethrough);
+
+        private static bool IsMissing(object value) => value == null || value == DBNull.Value;
 
         private static void AddShape(Excel.Shape shape, List<Target> result, bool includeOcrOverlays = false)
         {
@@ -661,7 +714,8 @@ namespace OfficeTranslate.ExcelAddIn
                     var range = shape.TextFrame2.TextRange;
                     var text = range.Text?.TrimEnd('\r', '\n') ?? string.Empty;
                     if (!string.IsNullOrWhiteSpace(text))
-                        result.Add(new Target(text, (value, bilingual) => range.Text = value));
+                        result.Add(new Target(text, (value, bilingual) => range.Text = value,
+                            () => ShapeTextFormatting.Capture(range, text)));
                     return;
                 }
             }

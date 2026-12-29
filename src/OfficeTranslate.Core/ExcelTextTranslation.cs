@@ -6,11 +6,17 @@ using System.Threading.Tasks;
 
 namespace OfficeTranslate.Core
 {
-    // The source string is captured on the UI thread; only Write touches COM.
+    // Capture and write run on the Office STA, within the bounded cell window.
     internal sealed class ExcelTextTarget
     {
         private readonly Action<string, bool> _write;
-        public ExcelTextTarget(string text, Action<string, bool> write) { Text = text; _write = write; }
+        public ExcelTextTarget(string text, Action<string, bool> write, Func<FormattedText>? capture = null)
+        {
+            Text = text;
+            _write = write;
+            Capture = capture ?? (() => new FormattedText(text));
+        }
+        public Func<FormattedText> Capture { get; }
         public string Text { get; }
         public void Write(string value, bool bilingual) => _write(value, bilingual);
     }
@@ -35,7 +41,12 @@ namespace OfficeTranslate.Core
                     try
                     {
                         workToken.ThrowIfCancellationRequested();
-                        var result = await translate(target.Text, workToken).ConfigureAwait(false);
+                        var content = await ui.InvokeAsync(() =>
+                        {
+                            workToken.ThrowIfCancellationRequested();
+                            return target.Capture();
+                        }).ConfigureAwait(false);
+                        var result = await content.TranslateAsync(translate, workToken).ConfigureAwait(false);
                         workToken.ThrowIfCancellationRequested();
                         await ui.InvokeAsync(() =>
                         {
@@ -44,8 +55,9 @@ namespace OfficeTranslate.Core
                             if (result.Changed)
                             {
                                 var translated = result.Text.TrimEnd('\r', '\n');
-                                target.Write(settings.BilingualMode ? target.Text + Environment.NewLine + translated : translated,
-                                    settings.BilingualMode);
+                                var prefix = settings.BilingualMode ? target.Text + Environment.NewLine : "";
+                                target.Write(prefix + translated, settings.BilingualMode);
+                                content.Apply(result, translated.Length, prefix.Length);
                             }
                             summary.Record(result);
                             // Increment and report on the same UI queue so progress never regresses.
