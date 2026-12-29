@@ -1,6 +1,6 @@
 # OfficeTranslate 应用说明
 
-当前开发版本 **2.3.15.0**，分支 `fix/security-audit-findings`。
+当前开发版本 **2.3.16.0**，分支 `fix/security-audit-findings`。
 
 ## 分功能参数
 
@@ -14,7 +14,13 @@
 
 三个宿主共用当前用户的 `%LOCALAPPDATA%\OfficeTranslate\settings.json`。旧配置缺少总开关时默认开启，缺少整个参数组时使用表中默认值。已保存的设置优先。点击「保存」才写入，取消放弃本次修改。设置窗口按已保存的语言显示，下次打开时使用新语言。原有默认服务为 Ollama，界面为简体中文。源语言、目标语言和双语模式沿用会话设置。
 
-## 2.3.15 术语表
+## 2.3.16 短文本上下文
+
+相邻的同语种短段落或格式片段共用一次翻译请求。每段少于 20 个字符，每组最多 8 段，正文连同分隔符和占位符最多 160 个字符。分隔符校验失败时逐段重译。
+
+## 2.3.16 术语表
+
+三端共用 `settings.json` 的 `Glossary` 字段。每行左侧为原词，右侧为译名。支持半角或全角等号、箭头（`→`、`->`、`=>`）、制表符、冒号和两列逗号分隔文本。可带 `source=target` 或 `原词=译名` 表头。反向翻译需要另写一行。术语跨多个字符格式时，按原格式所占比例分配译文字元。
 
 在「翻译服务设置 → 术语表」中每行填写一组 `原词=译名`。例如，韩译中时可填写 `모바일=Mobile` 和 `모듈=Module`。独立术语直接在本地替换，句中术语随上下文一起定位，译文校验后填入指定译名。匹配区分大小写，重叠时优先匹配同一位置的最长原词。
 
@@ -36,7 +42,7 @@ dotnet test OfficeTranslate.Word.sln -c Release --no-build --no-restore --logger
 
 全量测试包含真实窗口、键盘、剪贴板及 Excel COM 集成用例，须在已登录的交互桌面运行。不要通过过滤或跳过测试来声称全量通过。
 
-`VERSION.txt`、三宿主 AssemblyVersion / FileVersion、Core Version 均为 **2.3.15.0**。WiX 的 ProductVersion 和 COM 注册版本由构建脚本读取同一版本文件。
+`VERSION.txt`、三宿主 AssemblyVersion / FileVersion、Core Version 均为 **2.3.16.0**。WiX 的 ProductVersion 和 COM 注册版本由构建脚本读取同一版本文件。
 
 ## 功能使用
 

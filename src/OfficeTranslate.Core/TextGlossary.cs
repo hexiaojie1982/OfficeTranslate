@@ -9,15 +9,27 @@ namespace OfficeTranslate.Core
     {
         private readonly Dictionary<string, string> _targets = new Dictionary<string, string>(StringComparer.Ordinal);
         private readonly Regex? _terms;
+        private static readonly Regex EqualsSeparator = new Regex(@"=>|[=＝]");
+        private static readonly Regex AlternateSeparator = new Regex(@"->|→|\t|[：:]|[,，]");
 
         public TextGlossary(string entries)
         {
             foreach (var line in (entries ?? string.Empty).Split('\r', '\n'))
             {
-                var separator = line.IndexOf('=');
-                if (separator < 0) continue;
-                var source = line.Substring(0, separator).Trim();
-                var target = line.Substring(separator + 1).Trim();
+                var row = line.Trim().TrimStart('\uFEFF').Trim();
+                var separator = EqualsSeparator.Match(row);
+                if (!separator.Success) separator = AlternateSeparator.Match(row);
+                if (!separator.Success) continue;
+                var source = row.Substring(0, separator.Index).Trim();
+                var target = row.Substring(separator.Index + separator.Length).Trim();
+                // Pasted tables must have exactly two columns. Never guess a
+                // direction from a language tag or reverse a user's mapping.
+                if (separator.Value == "\t" && target.Contains("\t") ||
+                    (separator.Value == "," || separator.Value == "，") && target.IndexOfAny(new[] { ',', '，' }) >= 0)
+                    continue;
+                if ((source.Equals("source", StringComparison.OrdinalIgnoreCase) &&
+                     target.Equals("target", StringComparison.OrdinalIgnoreCase)) ||
+                    (source == "原词" && target == "译名")) continue;
                 if (source.Length > 0 && target.Length > 0 && !_targets.ContainsKey(source))
                     _targets.Add(source, target);
             }

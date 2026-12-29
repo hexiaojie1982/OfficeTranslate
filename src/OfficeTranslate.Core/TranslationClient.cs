@@ -324,7 +324,7 @@ namespace OfficeTranslate.Core
         }
 
         private async Task<TranslationResult> TranslateGlossaryChunkAsync(ProtectedTranslationText text, string sourceLanguage,
-            TranslationSettings settings, CancellationToken token)
+            TranslationSettings settings, CancellationToken token, int firstAttempt = 0)
         {
             // Validate only the surrounding prose. The target can use a different script,
             // look like a translation label, or itself be another glossary source.
@@ -334,25 +334,33 @@ namespace OfficeTranslate.Core
                 return TranslationResult.Translated(local);
 
             var prompt = GetPromptDescriptor(settings, sourceLanguage, PromptMode.Protected);
-            var spacing = NeedsCjkLoanwordSpacing(settings);
             var echo = false;
-            for (var attempt = 0; attempt < 2; attempt++)
+            for (var attempt = firstAttempt; attempt < 2; attempt++)
             {
                 var response = await SendTranslationRequestAsync(text.Text, prompt, settings, token, attempt > 0).ConfigureAwait(false);
                 var candidate = StripTranslationPrefix(response.Content);
                 echo = IsPromptEcho(text.OriginalText, candidate, settings);
                 if (echo || response.Truncated || string.IsNullOrWhiteSpace(candidate)) continue;
-                try
-                {
-                    var restored = text.RestoreProtectedText(candidate, spacing);
-                    var prose = text.ApplyGlossary(restored, false, omitGlossary: true);
-                    if (IsCompleteTranslation(source, prose, settings))
-                        return TranslationResult.Translated(text.ApplyGlossary(restored, spacing));
-                }
-                catch (ProtectedContentException) { }
+                var accepted = AcceptGlossaryTranslation(text, candidate, settings);
+                if (accepted != null) return accepted;
             }
             // Keep the local terms even if the model failed to translate the rest.
             return TranslationResult.Translated(local, needsReview: true, promptEchoReviews: echo ? 1 : 0);
+        }
+
+        private static TranslationResult? AcceptGlossaryTranslation(ProtectedTranslationText text, string candidate,
+            TranslationSettings settings)
+        {
+            var spacing = NeedsCjkLoanwordSpacing(settings);
+            try
+            {
+                var restored = text.RestoreProtectedText(candidate, spacing);
+                var prose = text.ApplyGlossary(restored, false, omitGlossary: true);
+                if (IsCompleteTranslation(text.RestoreOriginal(omitGlossary: true), prose, settings))
+                    return TranslationResult.Translated(text.ApplyGlossary(restored, spacing));
+            }
+            catch (ProtectedContentException) { }
+            return null;
         }
 
         private async Task<TranslationResult> TranslateMixedLanguageChunkAsync(string original, ProtectedTranslationText protectedText, string sourceLanguage, TranslationSettings settings, CancellationToken token)
@@ -893,7 +901,9 @@ namespace OfficeTranslate.Core
             });
             return PromptDescriptors.GetOrAdd(descriptorKey, _ =>
             {
-                var prompt = BuildPrompt(settings, sourceLanguage, mode == PromptMode.Protected);
+                var prompt = BuildPrompt(settings, sourceLanguage, mode == PromptMode.Protected || mode == PromptMode.Context);
+                if (mode == PromptMode.Context)
+                    prompt += "\n以下是相邻的短片段，请结合上下文逐段翻译。每个分隔符（如 ⟦OT_SEG_01⟧）必须原样保留一次，顺序不变。每段译文对应原段，禁止合并、拆分、补充或提问。";
                 if (mode == PromptMode.Strict)
                     prompt += "\n重要：上一次结果没有完成翻译。本次必须将输入中的源语言内容实际转换为目标语言；不得原样返回输入，不得返回空内容。";
                 return new PromptDescriptor(prompt, "ot-" + TranslationSessionCache.Hash(prompt));
@@ -902,7 +912,7 @@ namespace OfficeTranslate.Core
 
         private static string BuildPrompt(TranslationSettings s, string sourceLanguage, bool protectedPlaceholders)
         {
-            var glossary = string.IsNullOrWhiteSpace(s.Glossary) ? "" : "\n必须遵循以下术语表（每行 source=target）：\n" + s.Glossary;
+            var glossary = string.IsNullOrWhiteSpace(s.Glossary) ? "" : "\n必须遵循以下术语表（每行左侧为原词，右侧为译名）：\n" + s.Glossary;
             var spacing = CjkLoanwordSpacingInstruction(s);
             var targetOutput = TargetLanguageOutputInstruction(s.TargetLanguage);
             if (SourceLanguageProtector.IsAutomatic(s.SourceLanguage))
@@ -1068,7 +1078,7 @@ namespace OfficeTranslate.Core
             public bool Truncated { get; }
         }
 
-        private enum PromptMode { Direct, Strict, Protected }
+        private enum PromptMode { Direct, Strict, Protected, Context }
 
         public void Dispose() { _http.Dispose(); _imageHttp.Dispose(); }
     }

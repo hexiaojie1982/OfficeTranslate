@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -10,8 +11,9 @@ namespace OfficeTranslate.Core
     {
         public WordTextTarget(string text, Action<string> write)
             : this(new FormattedText(text), result => write(result.Text.TrimEnd('\r', '\a'))) { }
-        public WordTextTarget(FormattedText content, Action<TranslationResult> write)
-        { Content = content; Write = write; }
+        public WordTextTarget(FormattedText content, Action<TranslationResult> write, bool adjacent = true)
+        { Content = content; Write = write; Adjacent = adjacent; }
+        public bool Adjacent { get; }
         public FormattedText Content { get; }
         public Action<TranslationResult> Write { get; }
     }
@@ -22,77 +24,93 @@ namespace OfficeTranslate.Core
             TranslationSettings settings, TranslationTaskSummary summary, int imageCount,
             Func<string, CancellationToken, Task<TranslationResult>> translate,
             CancellationToken token, Action<string> progress, OfficeUiDispatcher ui,
-            Func<string, int, int, string> formatProgress)
+            Func<string, int, int, string> formatProgress, TranslationClient.ContextTranslator? context = null)
         {
             settings.ValidateParallelTextBlocks();
             // A bounded rolling window limits both requests and buffered results.
             // Only this consumer commits, in source order. No worker touches COM.
-            var pending = new Queue<Task<Outcome>>();
+            var pending = new Queue<Task<Outcome[]>>();
             var next = 0;
             using (var stop = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
                 var workToken = stop.Token;
-                async Task<Outcome> StartAsync(int index)
+                async Task<Outcome[]> StartAsync(int index, int count)
                 {
                     workToken.ThrowIfCancellationRequested();
                     await ui.InvokeAsync(() =>
                     {
                         workToken.ThrowIfCancellationRequested();
-                        progress(formatProgress("TextTranslating", imageCount + index + 1, summary.Total));
+                        for (var i = 0; i < count; i++)
+                            progress(formatProgress("TextTranslating", imageCount + index + i + 1, summary.Total));
                     }).ConfigureAwait(false);
                     workToken.ThrowIfCancellationRequested();
                     try
                     {
+                        if (count > 1)
+                        {
+                            var texts = targets.Skip(index).Take(count).Select(t => t.Content.Text).ToArray();
+                            var results = await context!.TranslateGroupAsync(texts, workToken).ConfigureAwait(false);
+                            return results.Select(result => new Outcome(result, null)).ToArray();
+                        }
                         var text = targets[index].Content.Text;
                         var hasText = false;
                         foreach (var c in text) if (char.IsLetterOrDigit(c)) { hasText = true; break; }
                         var result = hasText
-                            ? await targets[index].Content.TranslateAsync(translate, workToken).ConfigureAwait(false)
+                            ? await targets[index].Content.TranslateAsync(translate, workToken, context).ConfigureAwait(false)
                             : TranslationResult.Skipped(text);
                         workToken.ThrowIfCancellationRequested();
-                        return new Outcome(result, null);
+                        return new[] { new Outcome(result, null) };
                     }
                     catch (OperationCanceledException) when (workToken.IsCancellationRequested) { throw; }
-                    catch (Exception ex) { return new Outcome(null, ex); }
+                    catch (Exception ex) { return Enumerable.Repeat(new Outcome(null, ex), count).ToArray(); }
                 }
 
                 try
                 {
-                    for (var index = 0; index < targets.Count; index++)
+                    var index = 0;
+                    while (index < targets.Count)
                     {
                         token.ThrowIfCancellationRequested();
                         while (next < targets.Count && pending.Count < settings.MaxParallelTextBlocks)
-                            pending.Enqueue(StartAsync(next++));
-                        // Keep the head in the queue until consumed so finally drains it too.
-                        var outcome = await pending.Peek().ConfigureAwait(false);
-                        var currentIndex = index;
-                        await ui.InvokeAsync(() =>
                         {
-                            token.ThrowIfCancellationRequested();
-                            if (outcome.Error != null)
-                                summary.RecordTextFailure(currentIndex + 1, false, outcome.Error);
-                            else
+                            var count = context?.GroupSize(next, targets.Count, i => targets[i].Content.MergeableText,
+                                i => targets[i].Adjacent) ?? 1;
+                            pending.Enqueue(StartAsync(next, count));
+                            next += count;
+                        }
+                        // Keep the head in the queue until consumed so finally drains it too.
+                        var outcomes = await pending.Peek().ConfigureAwait(false);
+                        foreach (var outcome in outcomes)
+                        {
+                            var currentIndex = index++;
+                            await ui.InvokeAsync(() =>
                             {
-                                var result = outcome.Result!;
-                                if (result.Changed)
+                                token.ThrowIfCancellationRequested();
+                                if (outcome.Error != null)
+                                    summary.RecordTextFailure(currentIndex + 1, false, outcome.Error);
+                                else
                                 {
-                                    progress(formatProgress("TextWriting", currentIndex + 1, targets.Count));
-                                    // A progress subscriber can cancel synchronously too.
-                                    token.ThrowIfCancellationRequested();
-                                    try { targets[currentIndex].Write(result); }
-                                    catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
+                                    var result = outcome.Result!;
+                                    if (result.Changed)
                                     {
-                                        summary.RecordTextFailure(currentIndex + 1, true, ex);
-                                        progress(formatProgress("TextCompleted", imageCount + currentIndex + 1, summary.Total));
-                                        return;
+                                        progress(formatProgress("TextWriting", currentIndex + 1, targets.Count));
+                                        // A progress subscriber can cancel synchronously too.
+                                        token.ThrowIfCancellationRequested();
+                                        try { targets[currentIndex].Write(result); }
+                                        catch (Exception ex) when (!(ex is OperationCanceledException && token.IsCancellationRequested))
+                                        {
+                                            summary.RecordTextFailure(currentIndex + 1, true, ex);
+                                            progress(formatProgress("TextCompleted", imageCount + currentIndex + 1, summary.Total));
+                                            return;
+                                        }
                                     }
+                                    // Record only after the entire write has committed, even if
+                                    // cancellation arrives during that synchronous commit.
+                                    summary.Record(result);
                                 }
-                                // Record only after the entire write has committed, even if
-                                // cancellation arrives during that synchronous commit.
-                                summary.Record(result);
-                            }
-                            progress(formatProgress("TextCompleted", imageCount + currentIndex + 1, summary.Total));
-                        }).ConfigureAwait(false);
+                                progress(formatProgress("TextCompleted", imageCount + currentIndex + 1, summary.Total));
+                            }).ConfigureAwait(false);
+                        }
                         _ = pending.Dequeue(); // Already awaited and committed above.
                     }
                     token.ThrowIfCancellationRequested();

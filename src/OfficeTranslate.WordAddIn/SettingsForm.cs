@@ -102,7 +102,8 @@ namespace OfficeTranslate.WordAddIn
             modelPanel.Controls.Add(_model, 0, 0); modelPanel.Controls.Add(_refreshModels, 1, 0); AddRow(card, 4, T("Model"), modelPanel);
             AddRow(card, 5, T("ImageModel"), _imageModel);
             AddRow(card, 6, T("Chunk"), _chunkSize); AddRow(card, 7, T("WordTextConcurrency"), _textConcurrency);
-            AddRow(card, 8, T("TranslationStyle"), _translationStyle); AddRow(card, 9, T("Instructions"), _instructions); AddRow(card, 10, T("Glossary"), _glossary);
+            AddRow(card, 8, T("TranslationStyle"), _translationStyle); AddRow(card, 9, T("Instructions"), _instructions);
+            AddRow(card, 10, T("Glossary") + "\r\n모바일=Mobile", _glossary);
             _status.Text = T("InitialStatus"); _status.AutoSize = true; _status.ForeColor = Color.FromArgb(90, 104, 122); _status.Margin = new Padding(0, 10, 0, 0);
             card.Controls.Add(_status, 0, 11); card.SetColumnSpan(_status, 2);
 

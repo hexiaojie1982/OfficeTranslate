@@ -342,6 +342,10 @@ namespace OfficeTranslate.Core
             var dominant = Math.Max(Math.Max(hangul, kana), Math.Max(han, latin));
             dominant = Math.Max(dominant, Math.Max(cyrillic, arabic));
             if (dominant == 0) return null;
+            // Technical headings such as DRAM 억 Gb contain more Latin
+            // letters than Hangul, but only the Korean part is prose.
+            if (latin == dominant && hangul > 0 && text.Length < 20 && !Regex.IsMatch(text, "[a-z]{2,}"))
+                return "韩语";
             if (hangul == dominant) return "韩语";
             if (kana == dominant) return "日语";
             if (han == dominant) return "简体中文";
@@ -372,7 +376,7 @@ namespace OfficeTranslate.Core
             return false;
         }
 
-        private static bool ContainsSourceLetter(string text, string sourceLanguage)
+        internal static bool ContainsSourceLetter(string text, string sourceLanguage)
         {
             foreach (var character in text)
                 if (IsSourceLetter(character, sourceLanguage)) return true;

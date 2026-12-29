@@ -41,13 +41,30 @@ namespace OfficeTranslate.PowerPointAddIn
                 var total = targets.Count + images.Count;
                 var summary = Summary = new TranslationTaskSummary(total);
                 ui.LogProbe("text_loop_before");
+                var context = new TranslationClient.ContextTranslator(client, settings);
+                TranslationResult[] group = Array.Empty<TranslationResult>();
+                var groupStart = 0;
                 for (var i = 0; i < targets.Count; i++)
                 {
                     token.ThrowIfCancellationRequested();
                     progress($"OfficeTranslate：正在翻译 {i + 1}/{total}");
                     var target = targets[i];
-                    var result = await target.Content.TranslateAsync(
-                        (text, cancellation) => client.TranslateDetailedAsync(text, settings, cancellation), token);
+                    if (i >= groupStart + group.Length)
+                    {
+                        groupStart = i;
+                        var count = context.GroupSize(i, targets.Count, index => targets[index].Content.MergeableText,
+                            index => !targets[index].StartsSlide);
+                        if (count == 1)
+                            group = new[] { await target.Content.TranslateAsync(
+                                (text, cancellation) => client.TranslateDetailedAsync(text, settings, cancellation), token, context) };
+                        else
+                        {
+                            var texts = new string[count];
+                            for (var j = 0; j < count; j++) texts[j] = targets[i + j].Content.Text;
+                            group = await context.TranslateGroupAsync(texts, token);
+                        }
+                    }
+                    var result = group[i - groupStart];
                     token.ThrowIfCancellationRequested();
                     if (result.Changed)
                     {
@@ -543,8 +560,15 @@ namespace OfficeTranslate.PowerPointAddIn
         {
             var result = new List<Target>();
             foreach (PowerPoint.Slide slide in _powerPoint.ActivePresentation.Slides)
-                foreach (PowerPoint.Shape shape in slide.Shapes) AddShape(shape, result);
+                AddSlide(slide, result);
             return result;
+        }
+
+        private static void AddSlide(PowerPoint.Slide slide, List<Target> result)
+        {
+            var first = result.Count;
+            foreach (PowerPoint.Shape shape in slide.Shapes) AddShape(shape, result);
+            if (first < result.Count) result[first].StartsSlide = true;
         }
 
         private List<Target> ReadSelection()
@@ -577,7 +601,7 @@ namespace OfficeTranslate.PowerPointAddIn
             else if (selection.Type == PowerPoint.PpSelectionType.ppSelectionSlides)
             {
                 foreach (PowerPoint.Slide slide in selection.SlideRange)
-                    foreach (PowerPoint.Shape shape in slide.Shapes) AddShape(shape, result);
+                    AddSlide(slide, result);
             }
             return result;
         }
@@ -655,6 +679,7 @@ namespace OfficeTranslate.PowerPointAddIn
                 _range = range;
                 Content = ShapeTextFormatting.Capture(range, text);
             }
+            public bool StartsSlide { get; set; }
             public FormattedText Content { get; }
             public string Text => Content.Text;
             public void Write(TranslationResult result, bool bilingual)

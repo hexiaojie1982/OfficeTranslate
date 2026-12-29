@@ -49,7 +49,7 @@ namespace OfficeTranslate.ExcelAddIn
                 ui.LogProbe("text_loop_before");
                 await ExcelTextTranslation.RunAsync(targets, settings, summary,
                     (text, cancellation) => client.TranslateDetailedAsync(text, settings, cancellation),
-                    token, progress, ui);
+                    token, progress, ui, new TranslationClient.ContextTranslator(client, settings));
                 ui.LogProbe("text_loop_after");
                 ui.LogProbe("image_loop_before");
                 for (var i = 0; i < images.Count; i++)
@@ -629,6 +629,8 @@ namespace OfficeTranslate.ExcelAddIn
                 var formulaFlags = RangeGridHelper.Normalize(area.HasFormula);
                 var rows = values.GetLength(0);
                 var cols = values.GetLength(1);
+                var lastRow = -1;
+                var lastColumn = -1;
                 for (var r = 0; r < rows; r++)
                     for (var c = 0; c < cols; c++)
                     {
@@ -643,7 +645,10 @@ namespace OfficeTranslate.ExcelAddIn
                             {
                                 targetCell.Value2 = ExcelCellText.Literal(text);
                                 if (bilingual) targetCell.WrapText = true;
-                            }, () => CaptureCell(targetCell, value)));
+                            }, () => CaptureCell(targetCell, value),
+                                adjacent: (lastRow == r && lastColumn + 1 == c) || (lastColumn == c && lastRow + 1 == r)));
+                            lastRow = r;
+                            lastColumn = c;
                         }
                     }
             }
@@ -715,7 +720,7 @@ namespace OfficeTranslate.ExcelAddIn
                     var text = range.Text?.TrimEnd('\r', '\n') ?? string.Empty;
                     if (!string.IsNullOrWhiteSpace(text))
                         result.Add(new Target(text, (value, bilingual) => range.Text = value,
-                            () => ShapeTextFormatting.Capture(range, text)));
+                            () => ShapeTextFormatting.Capture(range, text), adjacent: false));
                     return;
                 }
             }

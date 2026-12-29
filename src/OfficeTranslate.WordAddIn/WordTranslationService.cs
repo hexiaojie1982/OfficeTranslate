@@ -144,12 +144,13 @@ namespace OfficeTranslate.WordAddIn
                         undo.StartCustomRecord(bilingual ? $"OfficeTranslate 双语排版 {blockNumber}/{targets.Count}" : $"OfficeTranslate 翻译 {blockNumber}/{targets.Count}");
                         try { WriteTarget(target, result, bilingual); }
                         finally { undo.EndCustomRecord(); }
-                    }));
+                    }, target.Adjacent));
                 }
                 await WordTextTranslation.RunAsync(textTargets, settings, summary, images.Count,
                     (text, workToken) => client.TranslateDetailedAsync(text, settings, workToken),
                     token, progress, ui, (key, current, count) =>
-                        string.Format(UiText.Get(settings.UiLanguage, key), current, count));
+                        string.Format(UiText.Get(settings.UiLanguage, key), current, count),
+                    new TranslationClient.ContextTranslator(client, settings));
                 ui.LogProbe("text_loop_after");
                 return summary;
             }
@@ -1776,10 +1777,13 @@ namespace OfficeTranslate.WordAddIn
         {
             var result = new List<Target>();
             // P0 (4ca3b46 review): read the entry document's paragraphs.
+            var adjacent = false;
             foreach (Paragraph paragraph in TaskDocument().StoryRanges[WdStoryType.wdMainTextStory].Paragraphs)
             {
                 var target = ToTarget(paragraph.Range);
-                if (HasTranslatableText(target.Text)) result.Add(target);
+                target.Adjacent = adjacent;
+                adjacent = HasTranslatableText(target.Text);
+                if (adjacent) result.Add(target);
             }
             return result;
         }
@@ -1831,6 +1835,7 @@ namespace OfficeTranslate.WordAddIn
             }
             public Range Range { get; }
             public Shape? Shape { get; }
+            public bool Adjacent { get; set; }
             public string Text { get; }
             public FormattedText Content { get; }
         }
