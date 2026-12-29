@@ -42,14 +42,14 @@ namespace OfficeTranslate.Core
                     : settings.BaseUrl.TrimEnd('/') + "/chat/completions";
                 try
                 {
-                    result = await RequestImageRegionsAsync(endpoint, model, prompt, base64, settings, token, true,
+                    result = await RequestImageRegionsAsync(endpoint, model, prompt, base64, settings, token, true, settings.OcrParameters,
                         content => rawContent = content).ConfigureAwait(false);
                 }
                 catch (ImageFormatNotSupportedException)
                 {
                     // Older compatible servers can reject structured output;
                     // fallback still has the SAME image token budget and prompt.
-                    result = await RequestImageRegionsAsync(endpoint, model, prompt, base64, settings, token, false,
+                    result = await RequestImageRegionsAsync(endpoint, model, prompt, base64, settings, token, false, settings.OcrParameters,
                         content => rawContent = content).ConfigureAwait(false);
                 }
                 result = ImageRecognitionText.FromImageResponse(result);

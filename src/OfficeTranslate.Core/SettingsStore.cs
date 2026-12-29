@@ -8,10 +8,14 @@ namespace OfficeTranslate.Core
 {
     public sealed class SettingsStore
     {
-        private readonly string _path = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "OfficeTranslate", "settings.json");
+        private readonly string _path;
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+
+        public SettingsStore() : this(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OfficeTranslate", "settings.json")) { }
+
+        internal SettingsStore(string path) => _path = path;
 
         public TranslationSettings Load()
         {

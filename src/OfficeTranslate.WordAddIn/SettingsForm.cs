@@ -23,6 +23,10 @@ namespace OfficeTranslate.WordAddIn
         private readonly ComboBox _translationStyle = new ComboBox();
         private readonly TextBox _instructions = new TextBox();
         private readonly TextBox _glossary = new TextBox();
+        private readonly CheckBox _enableParameters = new CheckBox { AutoSize = true };
+        private readonly ParameterRow _translationParameters = new ParameterRow();
+        private readonly ParameterRow _chatParameters = new ParameterRow();
+        private readonly ParameterRow _ocrParameters = new ParameterRow();
         private readonly Label _status = new Label();
         private readonly CancellationTokenSource _cancellation = new CancellationTokenSource();
         private TranslationSettings _existing = new TranslationSettings();
@@ -98,9 +102,17 @@ namespace OfficeTranslate.WordAddIn
             modelPanel.Controls.Add(_model, 0, 0); modelPanel.Controls.Add(_refreshModels, 1, 0); AddRow(card, 4, T("Model"), modelPanel);
             AddRow(card, 5, T("ImageModel"), _imageModel);
             AddRow(card, 6, T("Chunk"), _chunkSize); AddRow(card, 7, T("WordTextConcurrency"), _textConcurrency);
-            AddRow(card, 8, T("TranslationStyle"), _translationStyle); AddRow(card, 9, T("Instructions"), _instructions); AddRow(card, 10, T("Glossary"), _glossary);
+            AddRow(card, 8, T("TranslationStyle"), _translationStyle); AddRow(card, 9, T("Instructions"), _instructions);
+            AddRow(card, 10, T("Glossary") + "\r\n모바일=Mobile", _glossary);
             _status.Text = T("InitialStatus"); _status.AutoSize = true; _status.ForeColor = Color.FromArgb(90, 104, 122); _status.Margin = new Padding(0, 10, 0, 0);
-            card.Controls.Add(_status, 0, 11); card.SetColumnSpan(_status, 2); root.Controls.Add(card, 0, 1);
+            card.Controls.Add(_status, 0, 11); card.SetColumnSpan(_status, 2);
+
+            var tabs = new TabControl { Dock = DockStyle.Fill };
+            var general = new TabPage(T("GeneralSettings"));
+            general.Controls.Add(card);
+            tabs.TabPages.Add(general);
+            tabs.TabPages.Add(BuildParametersPage());
+            root.Controls.Add(tabs, 0, 1);
 
             var buttonBar = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, Padding = new Padding(0, 14, 0, 0) };
             buttonBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); buttonBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); buttonBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -111,6 +123,65 @@ namespace OfficeTranslate.WordAddIn
             cancel.Margin = new Padding(0, 0, 8, 0); save.Margin = Padding.Empty;
             buttonBar.Controls.Add(cancel, 1, 0); buttonBar.Controls.Add(save, 2, 0); root.Controls.Add(buttonBar, 0, 2);
             Controls.Add(root); AcceptButton = save; CancelButton = cancel;
+        }
+
+        private TabPage BuildParametersPage()
+        {
+            var page = new TabPage(T("FunctionParameters")) { BackColor = Color.White, Padding = new Padding(18) };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1 };
+            _enableParameters.Text = T("EnableFunctionParameters");
+            layout.Controls.Add(_enableParameters);
+            layout.Controls.Add(new Label {
+                Text = T("FunctionParametersNote"), AutoSize = true, Dock = DockStyle.Fill,
+                ForeColor = Color.FromArgb(90, 104, 122), Margin = new Padding(3, 6, 3, 20)
+            });
+
+            var groups = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4 };
+            foreach (var width in new[] { 23, 25, 25, 27 })
+                groups.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, width));
+            groups.Controls.Add(new Label(), 0, 0);
+            groups.Controls.Add(new Label { Text = T("FunctionTemperature"), AutoSize = true }, 1, 0);
+            groups.Controls.Add(new Label { Text = T("FunctionEffort"), AutoSize = true }, 2, 0);
+            groups.Controls.Add(new Label { Text = T("FunctionPreserve"), AutoSize = true }, 3, 0);
+            _translationParameters.AddTo(groups, 1, T("FunctionTranslation"));
+            _chatParameters.AddTo(groups, 2, "Chat");
+            _ocrParameters.AddTo(groups, 3, "OCR");
+            _enableParameters.CheckedChanged += (s, e) => groups.Enabled = _enableParameters.Checked;
+            groups.Enabled = false;
+            layout.Controls.Add(groups);
+            page.Controls.Add(layout);
+            return page;
+        }
+
+        private sealed class ParameterRow
+        {
+            private readonly NumericUpDown _temperature = new NumericUpDown {
+                DecimalPlaces = 2, Minimum = 0, Maximum = 2, Increment = 0.1m, Dock = DockStyle.Fill
+            };
+            private readonly ComboBox _effort = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+            private readonly CheckBox _preserve = new CheckBox { AutoSize = true, Anchor = AnchorStyles.None };
+
+            public void AddTo(TableLayoutPanel layout, int row, string label)
+            {
+                _effort.Items.AddRange(new object[] { "off", "low", "high" });
+                layout.Controls.Add(new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left }, 0, row);
+                layout.Controls.Add(_temperature, 1, row);
+                layout.Controls.Add(_effort, 2, row);
+                layout.Controls.Add(_preserve, 3, row);
+            }
+
+            public void Load(FunctionParameters values)
+            {
+                _temperature.Value = Math.Max(_temperature.Minimum, Math.Min(_temperature.Maximum, values.Temperature));
+                _effort.SelectedIndex = Math.Max(0, _effort.Items.IndexOf(values.ReasoningEffort));
+                _preserve.Checked = values.PreserveThinking;
+            }
+
+            public FunctionParameters Read() => new FunctionParameters {
+                Temperature = _temperature.Value,
+                ReasoningEffort = (string)_effort.SelectedItem,
+                PreserveThinking = _preserve.Checked
+            };
         }
 
         private static void StyleButton(Button button, string text, bool primary)
@@ -141,6 +212,10 @@ namespace OfficeTranslate.WordAddIn
             foreach (var id in TranslationStyleCatalog.Ids) _translationStyle.Items.Add(UiText.TranslationStyle(_existing.UiLanguage, id));
             _translationStyle.SelectedIndex = Math.Max(0, Array.IndexOf(TranslationStyleCatalog.Ids, styleId));
             _instructions.Text = string.IsNullOrWhiteSpace(_existing.CustomInstructions) && styleId != "Custom" ? TranslationStyleCatalog.GetPrompt(styleId) : _existing.CustomInstructions;
+            _enableParameters.Checked = _existing.FunctionParametersEnabled;
+            _translationParameters.Load(_existing.TranslationParameters);
+            _chatParameters.Load(_existing.ChatParameters);
+            _ocrParameters.Load(_existing.OcrParameters);
             _glossary.Text = _existing.Glossary; _loading = false;
         }
 
@@ -231,6 +306,10 @@ namespace OfficeTranslate.WordAddIn
                 MaxParallelTextBlocks = (int)_textConcurrency.Value,
                 ChatQuestionSystemPrompt = _existing.ChatQuestionSystemPrompt, ChatSummarySystemPrompt = _existing.ChatSummarySystemPrompt,
                 ChatTranslateSystemPrompt = _existing.ChatTranslateSystemPrompt, ChatRewriteSystemPrompt = _existing.ChatRewriteSystemPrompt, ChatContextTokens = _existing.ChatContextTokens, ChatOutputTokens = _existing.ChatOutputTokens,
+                FunctionParametersEnabled = _enableParameters.Checked,
+                TranslationParameters = _translationParameters.Read(),
+                ChatParameters = _chatParameters.Read(),
+                OcrParameters = _ocrParameters.Read(),
                 ChatUseTranslationSettings = _existing.ChatUseTranslationSettings,
                 TranslationStyle = _translationStyle.SelectedIndex >= 0 ? TranslationStyleCatalog.Ids[_translationStyle.SelectedIndex] : "Custom",
                 CustomInstructions = _instructions.Text.Trim(), Glossary = _glossary.Text.Trim(),

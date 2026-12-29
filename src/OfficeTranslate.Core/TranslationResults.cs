@@ -10,8 +10,9 @@ namespace OfficeTranslate.Core
     public sealed class TranslationResult
     {
         internal TranslationResult(string text, bool changed, bool fromCache, bool skippedNoSource, bool needsReview,
-            int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0)
+            int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0, int[]? runEnds = null)
         {
+            RunEnds = runEnds;
             Text = text;
             Changed = changed;
             FromCache = fromCache;
@@ -19,19 +20,22 @@ namespace OfficeTranslate.Core
             NeedsReview = needsReview;
             FallbackTranslatedParagraphs = fallbackTranslatedParagraphs;
             FallbackReviewParagraphs = fallbackReviewParagraphs;
+            PromptEchoReviews = promptEchoReviews;
         }
 
+        internal int[]? RunEnds { get; }
         public string Text { get; }
         public bool Changed { get; }
         public bool FromCache { get; }
         public bool SkippedNoSource { get; }
         public bool NeedsReview { get; }
         public int FallbackTranslatedParagraphs { get; }
+        public int PromptEchoReviews { get; }
         public int FallbackReviewParagraphs { get; }
 
         internal static TranslationResult Translated(string text, bool needsReview = false,
-            int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0) =>
-            new TranslationResult(text, true, false, false, needsReview, fallbackTranslatedParagraphs, fallbackReviewParagraphs);
+            int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0) =>
+            new TranslationResult(text, true, false, false, needsReview, fallbackTranslatedParagraphs, fallbackReviewParagraphs, promptEchoReviews);
 
         internal static TranslationResult Cached(string text) =>
             new TranslationResult(text, true, true, false, false);
@@ -39,8 +43,8 @@ namespace OfficeTranslate.Core
         internal static TranslationResult Skipped(string text) =>
             new TranslationResult(text, false, false, true, false);
 
-        internal static TranslationResult Unchanged(string text, int fallbackReviewParagraphs = 0) =>
-            new TranslationResult(text, false, false, false, true, 0, fallbackReviewParagraphs);
+        internal static TranslationResult Unchanged(string text, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0) =>
+            new TranslationResult(text, false, false, false, true, 0, fallbackReviewParagraphs, promptEchoReviews);
     }
 
     public sealed class TextBlockFailure
@@ -79,6 +83,7 @@ namespace OfficeTranslate.Core
         public int TextUnchangedNeedsReview { get; private set; }
         public int TextPartiallyTranslated { get; private set; }
         public int FallbackTranslatedParagraphs { get; private set; }
+        public int PromptEchoReviews { get; private set; }
         public int FallbackReviewParagraphs { get; private set; }
         public int ImageNeedsReview { get; private set; }
         public int OcrImages { get; private set; }
@@ -98,6 +103,7 @@ namespace OfficeTranslate.Core
             {
                 FallbackTranslatedParagraphs += result.FallbackTranslatedParagraphs;
                 FallbackReviewParagraphs += result.FallbackReviewParagraphs;
+                PromptEchoReviews += result.PromptEchoReviews;
                 if (result.FromCache) CacheHits++;
                 else if (result.SkippedNoSource) SkippedNoSource++;
                 else if (result.NeedsReview)
@@ -165,6 +171,7 @@ namespace OfficeTranslate.Core
                 settings.MaxCharactersPerChunk.ToString(),
                 text ?? string.Empty
             });
+            if (settings.UseFunctionParameters) material += "\u001F" + settings.TranslationParameters.CacheKey;
             return Hash(material);
         }
 

@@ -14,6 +14,39 @@ namespace OfficeTranslate.Tests
     public class ExcelParallelCellsTests
     {
         [TestMethod]
+        public async Task MixedCell_BilingualCommit_RestoresSourceAndTranslatedFontsOnSta()
+        {
+            using (var pump = OfficeUiDispatcherTests.StartPumpingSta())
+            {
+                var spans = new List<(int, int, int)>();
+                var writes = new List<string>();
+                var target = new ExcelTextTarget("A blue", (text, bilingual) =>
+                {
+                    Assert.IsTrue(pump.Dispatcher.IsUiThread);
+                    writes.Add(text);
+                }, () =>
+                {
+                    Assert.IsTrue(pump.Dispatcher.IsUiThread);
+                    var content = new FormattedText("A blue");
+                    content.AddRun(2, (start, length) =>
+                    {
+                        Assert.IsTrue(pump.Dispatcher.IsUiThread);
+                        spans.Add((1, start, length));
+                    });
+                    content.AddRun(6, (start, length) => spans.Add((2, start, length)));
+                    return content;
+                });
+                var summary = new TranslationTaskSummary(1);
+                await ExcelTextTranslation.RunAsync(new[] { target }, new TranslationSettings { BilingualMode = true },
+                    summary, (text, token) => Task.FromResult(TranslationResult.Translated(text == "A" ? "Alpha" : "蓝")),
+                    CancellationToken.None, _ => { }, pump.Dispatcher);
+                CollectionAssert.AreEqual(new[] { "A blue" + Environment.NewLine + "Alpha 蓝" }, writes);
+                CollectionAssert.AreEqual(new[] { (1, 0, 2), (2, 2, 4), (1, 8, 6), (2, 14, 1) }, spans);
+                Assert.AreEqual(1, summary.Translated);
+            }
+        }
+
+        [TestMethod]
         public void Settings_DefaultAndJsonRoundTrip()
         {
             var json = new JavaScriptSerializer();

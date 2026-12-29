@@ -1,8 +1,30 @@
 # OfficeTranslate 应用说明
 
-当前开发版本：**2.3.9.0**；分支 `fix/security-audit-findings`，基于 main `3fba5c2`（v2.3.8）。本次只提交 PR，未合并、打 tag、发布、安装或发送文件。
+当前开发版本 **2.3.16.0**，分支 `fix/security-audit-findings`。
 
-## 安全修复
+## 分功能参数
+
+「翻译服务设置 → 分功能参数」默认开启，适用于内网 vLLM / LiteLLM。使用官方 API 时请手动关闭。Ollama 使用原生请求格式。温度可在 0–2 范围内编辑，推理强度可选 off、low、high。
+
+| 功能 | 温度 | 推理强度 | 保留思考 |
+| --- | --- | --- | --- |
+| 文本翻译、图片翻译、Chat 翻译 | 0.3 | off | 关闭 |
+| Chat 对话、总结、改写 | 0.7 | low | 开启 |
+| 纯 OCR | 0 | off | 关闭 |
+
+三个宿主共用当前用户的 `%LOCALAPPDATA%\OfficeTranslate\settings.json`。旧配置缺少总开关时默认开启，缺少整个参数组时使用表中默认值。已保存的设置优先。点击「保存」才写入，取消放弃本次修改。设置窗口按已保存的语言显示，下次打开时使用新语言。原有默认服务为 Ollama，界面为简体中文。源语言、目标语言和双语模式沿用会话设置。
+
+## 2.3.16 短文本上下文
+
+相邻的同语种短段落或格式片段共用一次翻译请求。每段少于 20 个字符，每组最多 8 段，正文连同分隔符和占位符最多 160 个字符。分隔符校验失败时逐段重译。
+
+## 2.3.16 术语表
+
+三端共用 `settings.json` 的 `Glossary` 字段。每行左侧为原词，右侧为译名。支持半角或全角等号、箭头（`→`、`->`、`=>`）、制表符、冒号和两列逗号分隔文本。可带 `source=target` 或 `原词=译名` 表头。反向翻译需要另写一行。术语跨多个字符格式时，按原格式所占比例分配译文字元。
+
+在「翻译服务设置 → 术语表」中每行填写一组 `原词=译名`。例如，韩译中时可填写 `모바일=Mobile` 和 `모듈=Module`。独立术语直接在本地替换，句中术语随上下文一起定位，译文校验后填入指定译名。匹配区分大小写，重叠时优先匹配同一位置的最长原词。
+
+## 2.3.9 安全修复
 
 - Excel 替换与双语翻译通过共享字面文本 helper 写回，避免模型输出成为公式。
 - Chat 响应最多 8 MiB 实际字节/累计字符，图片响应最多 16 MiB 实际字节；错误响应同样受限。
@@ -14,13 +36,13 @@
 在此分支根目录执行：
 
 ```powershell
-./build.ps1 -Configuration Release -SkipInstaller
-dotnet test OfficeTranslate.Word.sln -c Release --no-build --no-restore --logger 'trx;LogFileName=security-after.trx' --results-directory TestResults
+./build.ps1 -Configuration Release
+dotnet test OfficeTranslate.Word.sln -c Release --no-build --no-restore --logger 'trx;LogFileName=glossary-2315.trx' --results-directory TestResults
 ```
 
-全量测试包含真实窗口、键盘、剪贴板及 Excel COM 集成用例，须在已登录的交互桌面运行。不要通过过滤或跳过测试来声称全量通过。基线、最终结果及环境限制见 [2.3.9 验证记录](tests/VALIDATION-2.3.9-SECURITY-AUDIT.md)。
+全量测试包含真实窗口、键盘、剪贴板及 Excel COM 集成用例，须在已登录的交互桌面运行。不要通过过滤或跳过测试来声称全量通过。
 
-`VERSION.txt`、三宿主 AssemblyVersion / FileVersion、Core Version 均为 **2.3.9.0**。WiX 的 ProductVersion 和 COM 注册版本由构建脚本读取同一版本文件。本次使用 `-SkipInstaller`，未生成或验证 2.3.9 MSI；现存 artifacts 下的旧包不能代表本次代码。
+`VERSION.txt`、三宿主 AssemblyVersion / FileVersion、Core Version 均为 **2.3.16.0**。WiX 的 ProductVersion 和 COM 注册版本由构建脚本读取同一版本文件。
 
 ## 功能使用
 

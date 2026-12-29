@@ -135,21 +135,22 @@ namespace OfficeTranslate.WordAddIn
                 {
                     var target = targets[i];
                     var blockNumber = i + 1;
-                    textTargets.Add(new WordTextTarget(CleanWordObjectMarkers(target.Text), translatedText =>
+                    textTargets.Add(new WordTextTarget(target.Content, result =>
                     {
                         // The ordered consumer dispatches the entire per-block commit to
                         // the Office STA. Live duplicated Ranges track earlier text edits.
                         token.ThrowIfCancellationRequested();
                         var undo = _word.UndoRecord;
                         undo.StartCustomRecord(bilingual ? $"OfficeTranslate 双语排版 {blockNumber}/{targets.Count}" : $"OfficeTranslate 翻译 {blockNumber}/{targets.Count}");
-                        try { WriteTarget(target, translatedText, bilingual); }
+                        try { WriteTarget(target, result, bilingual); }
                         finally { undo.EndCustomRecord(); }
-                    }));
+                    }, target.Adjacent));
                 }
                 await WordTextTranslation.RunAsync(textTargets, settings, summary, images.Count,
                     (text, workToken) => client.TranslateDetailedAsync(text, settings, workToken),
                     token, progress, ui, (key, current, count) =>
-                        string.Format(UiText.Get(settings.UiLanguage, key), current, count));
+                        string.Format(UiText.Get(settings.UiLanguage, key), current, count),
+                    new TranslationClient.ContextTranslator(client, settings));
                 ui.LogProbe("text_loop_after");
                 return summary;
             }
@@ -1718,7 +1719,7 @@ namespace OfficeTranslate.WordAddIn
                     if (hasSelectedText && range.StoryType == WdStoryType.wdTextFrameStory
                         && range.InStory(textRange)) continue;
                     var text = StripMarks(textRange.Text ?? string.Empty);
-                    if (HasTranslatableText(text)) result.Add(new Target(shape, text));
+                    if (HasTranslatableText(text)) result.Add(new Target(textRange, text, shape));
                     // OCR ownership markers do not filter ordinary shape text.
                 }
                 catch (COMException) { } // Pictures/other shapes may not support TextFrame.
@@ -1726,47 +1727,63 @@ namespace OfficeTranslate.WordAddIn
             return result;
         }
 
-        private static void WriteTarget(Target target, string translatedText, bool bilingual)
+        private static FormattedText CaptureRuns(Range range, string text)
         {
-            if (target.Shape != null)
+            var content = new FormattedText(CleanWordObjectMarkers(text));
+            if (content.Text.Length == 0 || content.Text != text) return content;
+
+            var start = range.Start;
+            var segment = range.Duplicate;
+            for (var offset = 0; offset < text.Length;)
             {
-                var textRange = target.Shape.TextFrame.TextRange;
-                if (bilingual)
+                segment.SetRange(start + offset, start + offset);
+                segment.MoveEnd(WdUnits.wdCharacterFormatting, 1);
+                var end = Math.Min(text.Length, Math.Max(offset + 1, segment.End - start));
+                segment.End = start + end;
+                var font = segment.Font.Duplicate;
+                content.AddRun(end, (position, length) =>
                 {
-                    var insertion = ToTarget(textRange).Range!.Duplicate;
-                    insertion.Collapse(WdCollapseDirection.wdCollapseEnd);
-                    insertion.InsertAfter("\r" + translatedText);
-                }
-                else
-                {
-                    // Preserve the box's base character/paragraph formatting;
-                    // translation cannot map arbitrary mixed runs one-to-one.
-                    var first = textRange.Characters[1];
-                    var font = first.Font.Duplicate;
-                    var paragraph = first.ParagraphFormat.Duplicate;
-                    textRange.Text = translatedText;
-                    textRange.Font = font;
-                    textRange.ParagraphFormat = paragraph;
-                }
-                return;
+                    // Earlier paragraph writes can shift this live range.
+                    var first = range.Start + position;
+                    segment.SetRange(first, first + length);
+                    segment.Font = font;
+                });
+                offset = end;
             }
+            return content;
+        }
+
+        private static void WriteTarget(Target target, TranslationResult result, bool bilingual)
+        {
+            var range = target.Range;
+            var translatedText = result.Text.TrimEnd('\r', '\a');
             if (bilingual)
             {
-                var insertion = target.Range!.Duplicate;
+                var insertion = target.Shape == null ? range.Duplicate : ToTarget(range).Range;
                 insertion.Collapse(WdCollapseDirection.wdCollapseEnd);
                 insertion.InsertAfter("\r" + translatedText);
+                if (result.RunEnds != null)
+                    target.Content.Apply(result, translatedText.Length, target.Text.Length + 1);
+                return;
             }
-            else target.Range!.Text = translatedText;
+
+            var paragraph = target.Shape == null ? null : range.Characters[1].ParagraphFormat.Duplicate;
+            range.Text = translatedText;
+            if (paragraph != null) range.ParagraphFormat = paragraph;
+            target.Content.Apply(result, translatedText.Length);
         }
 
         private List<Target> ReadDocumentParagraphs()
         {
             var result = new List<Target>();
             // P0 (4ca3b46 review): read the entry document's paragraphs.
+            var adjacent = false;
             foreach (Paragraph paragraph in TaskDocument().StoryRanges[WdStoryType.wdMainTextStory].Paragraphs)
             {
                 var target = ToTarget(paragraph.Range);
-                if (HasTranslatableText(target.Text)) result.Add(target);
+                target.Adjacent = adjacent;
+                adjacent = HasTranslatableText(target.Text);
+                if (adjacent) result.Add(target);
             }
             return result;
         }
@@ -1809,11 +1826,18 @@ namespace OfficeTranslate.WordAddIn
 
         private sealed class Target
         {
-            public Target(Range range, string text) { Range = range; Text = text; }
-            public Target(Shape shape, string text) { Shape = shape; Text = text; }
-            public Range? Range { get; }
+            public Target(Range range, string text, Shape? shape = null)
+            {
+                Range = range;
+                Shape = shape;
+                Text = text;
+                Content = CaptureRuns(range, text);
+            }
+            public Range Range { get; }
             public Shape? Shape { get; }
+            public bool Adjacent { get; set; }
             public string Text { get; }
+            public FormattedText Content { get; }
         }
 
         private sealed class ImageTarget

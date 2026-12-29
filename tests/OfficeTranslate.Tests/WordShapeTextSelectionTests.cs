@@ -1,7 +1,11 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using OfficeTranslate.Core;
 using System.Runtime.InteropServices;
 using System.Runtime.Remoting.Messaging;
 using System.Runtime.Remoting.Proxies;
@@ -47,6 +51,41 @@ namespace OfficeTranslate.Tests
             public bool IsTextFrame;
             public int Writes;
             public int Appends;
+            public readonly List<(int End, object Font)> Runs = new List<(int, object)>();
+            public readonly List<(int Start, int End, object Font)> Applied = new List<(int, int, object)>();
+
+            private object Segment()
+            {
+                int start = 0, end = End;
+                return Proxy("Range", call =>
+                {
+                    switch (call.MethodName)
+                    {
+                        case "SetRange":
+                            start = (int)call.Args[0];
+                            end = (int)call.Args[1];
+                            return null;
+                        case "MoveEnd":
+                            end = Runs.Count == 0 ? End : Runs.Find(run => run.End > start).End;
+                            return 1;
+                        case "get_End": return end;
+                        case "get_Start": return start;
+                        case "set_End": end = (int)call.Args[0]; return null;
+                        case "get_Text": return Text.Substring(start, end - start);
+                        case "set_Text":
+                            Text = (string)call.Args[0] + Text.Substring(end);
+                            Writes++;
+                            return null;
+                        case "get_Duplicate": return Segment();
+                        case "get_Font": return Runs.Count == 0 ? Font : Runs.Find(run => run.End > start).Font;
+                        case "set_Font":
+                            Applied.Add((start, end, call.Args[0]));
+                            return null;
+                        default: return Unexpected(call);
+                    }
+                });
+            }
+
             public TextRange(string text)
             {
                 Text = text; Start = 0; End = text.Length;
@@ -66,7 +105,9 @@ namespace OfficeTranslate.Tests
                         case "get_Start": return Start;
                         case "get_End": return End;
                         case "set_End": End = (int)call.Args[0]; return null;
-                        case "get_Duplicate": return Value;
+                        case "get_Duplicate": return Runs.Count == 0 ? Value : Segment();
+                        case "SetRange": return null;
+                        case "MoveEnd": return 1;
                         case "get_Characters": return Collection("Characters", Value!);
                         case "get_Font": return Font;
                         case "set_Font": Font = call.Args[0]; return null;
@@ -111,7 +152,20 @@ namespace OfficeTranslate.Tests
         private static IList Read(object service) => (IList)Service.GetMethod("ReadSelection", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, null)!;
         private static string Source(object target) => (string)target.GetType().GetProperty("Text")!.GetValue(target)!;
         private static void Write(object target, string translated, bool bilingual = false) =>
-            Service.GetMethod("WriteTarget", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, new[] { target, translated, (object)bilingual });
+            WriteResult(target, TranslationResult.Translated(translated), bilingual);
+
+        private static void WriteResult(object target, TranslationResult result, bool bilingual = false) =>
+            Service.GetMethod("WriteTarget", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, new[] { target, result, (object)bilingual });
+
+        private static async Task TranslateRuns(object target, params string[] translations)
+        {
+            var content = (FormattedText)target.GetType().GetProperty("Content")!.GetValue(target)!;
+            var index = 0;
+            var result = await content.TranslateAsync((text, token) =>
+                Task.FromResult(TranslationResult.Translated(translations[index++])), CancellationToken.None);
+            Assert.AreEqual(translations.Length, index);
+            WriteResult(target, result);
+        }
         private static Type LoadService()
         {
             var configuration = new DirectoryInfo(AppDomain.CurrentDomain.BaseDirectory).Parent!.Name;
@@ -171,6 +225,70 @@ namespace OfficeTranslate.Tests
             var targets = Read(CreateService(body, false, null));
             Assert.AreEqual(1, targets.Count); Write(targets[0]!, "正文译文。");
             Assert.AreEqual("正文译文。", body.Text);
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task MixedRuns_RestoreEachCompleteFontAtTranslatedBoundaries(bool shapeSelection)
+        {
+            var range = new TextRange("A😀cdEFGH\r");
+            var red = RunFont(255, 18f, -1, 0, 0, "Arial");
+            var blue = RunFont(16711680, 12f, 0, -1, 1, "Calibri");
+            var green = RunFont(32768, 14f, -1, -1, 0, "Times New Roman");
+            range.Runs.Add((3, red));
+            range.Runs.Add((5, blue));
+            range.Runs.Add((9, green));
+            var targets = Read(CreateService(shapeSelection ? new TextRange("") : range,
+                shapeSelection, shapeSelection ? new[] { Shape(range) } : null));
+
+            await TranslateRuns(targets[0]!, "甲😀", "乙丙丁戊己", "庚辛壬");
+
+            Assert.AreEqual(1, range.Writes);
+            Assert.AreEqual("甲😀乙丙丁戊己庚辛壬" + (shapeSelection ? "" : "\r"), range.Text);
+            Assert.AreEqual(3, range.Applied.Count);
+            Assert.AreEqual((0, 3), (range.Applied[0].Start, range.Applied[0].End));
+            Assert.AreSame(red, range.Applied[0].Font);
+            Assert.AreEqual((3, 8), (range.Applied[1].Start, range.Applied[1].End));
+            Assert.AreSame(blue, range.Applied[1].Font);
+            Assert.AreEqual((8, 11), (range.Applied[2].Start, range.Applied[2].End));
+            Assert.AreSame(green, range.Applied[2].Font);
+        }
+
+        [TestMethod]
+        public async Task ShortTranslation_UsesExactRunLengths()
+        {
+            var range = new TextRange("A long sentence!");
+            var first = RunFont(255, 18f, -1, 0, 0, "Arial");
+            var last = RunFont(0, 12f, 0, 0, 0, "Calibri");
+            range.Runs.Add((1, first));
+            range.Runs.Add((range.Text.Length, last));
+            var targets = Read(CreateService(range, false, null));
+
+            await TranslateRuns(targets[0]!, "好", "！");
+
+            Assert.AreEqual(2, range.Applied.Count);
+            Assert.AreEqual((0, 1), (range.Applied[0].Start, range.Applied[0].End));
+            Assert.AreSame(first, range.Applied[0].Font);
+            Assert.AreEqual((1, 3), (range.Applied[1].Start, range.Applied[1].End));
+            Assert.AreSame(last, range.Applied[1].Font);
+        }
+
+        private static object RunFont(int color, float size, int bold, int italic, int underline, string name)
+        {
+            object? font = null;
+            font = Proxy("Font", call => call.MethodName switch
+            {
+                "get_Duplicate" => font,
+                "get_Color" => Enum.ToObject(OfficeType("WdColor"), color),
+                "get_Size" => size,
+                "get_Bold" => bold,
+                "get_Italic" => italic,
+                "get_Underline" => Enum.ToObject(OfficeType("WdUnderline"), underline),
+                "get_Name" => name,
+                _ => Unexpected(call)
+            });
+            return font;
         }
 
         [DataTestMethod]

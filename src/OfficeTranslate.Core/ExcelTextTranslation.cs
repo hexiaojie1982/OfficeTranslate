@@ -6,12 +6,20 @@ using System.Threading.Tasks;
 
 namespace OfficeTranslate.Core
 {
-    // The source string is captured on the UI thread; only Write touches COM.
+    // Capture and write run on the Office STA, within the bounded cell window.
     internal sealed class ExcelTextTarget
     {
         private readonly Action<string, bool> _write;
-        public ExcelTextTarget(string text, Action<string, bool> write) { Text = text; _write = write; }
+        public ExcelTextTarget(string text, Action<string, bool> write, Func<FormattedText>? capture = null, bool adjacent = true)
+        {
+            Text = text;
+            Adjacent = adjacent;
+            _write = write;
+            Capture = capture ?? (() => new FormattedText(text));
+        }
+        public Func<FormattedText> Capture { get; }
         public string Text { get; }
+        public bool Adjacent { get; }
         public void Write(string value, bool bilingual) => _write(value, bilingual);
     }
 
@@ -20,7 +28,8 @@ namespace OfficeTranslate.Core
         internal static async Task RunAsync(IReadOnlyList<ExcelTextTarget> targets,
             TranslationSettings settings, TranslationTaskSummary summary,
             Func<string, CancellationToken, Task<TranslationResult>> translate,
-            CancellationToken token, Action<string> progress, OfficeUiDispatcher ui)
+            CancellationToken token, Action<string> progress, OfficeUiDispatcher ui,
+            TranslationClient.ContextTranslator? context = null)
         {
             settings.ValidateParallelCells();
             var completed = 0;
@@ -30,27 +39,51 @@ namespace OfficeTranslate.Core
             {
                 var pending = new List<Task>();
                 var workToken = stop.Token;
-                async Task TranslateOneAsync(ExcelTextTarget target)
+                async Task TranslateGroupAsync(int start, int count)
                 {
                     try
                     {
                         workToken.ThrowIfCancellationRequested();
-                        var result = await translate(target.Text, workToken).ConfigureAwait(false);
-                        workToken.ThrowIfCancellationRequested();
+                        var contents = await ui.InvokeAsync(() =>
+                        {
+                            var captured = new FormattedText[count];
+                            for (var i = 0; i < count; i++)
+                            {
+                                workToken.ThrowIfCancellationRequested();
+                                captured[i] = targets[start + i].Capture();
+                            }
+                            return captured;
+                        }).ConfigureAwait(false);
+                        TranslationResult[] results;
+                        if (count > 1 && Array.TrueForAll(contents, c => c.MergeableText != null))
+                            results = await context!.TranslateGroupAsync(Array.ConvertAll(contents, c => c.Text), workToken)
+                                .ConfigureAwait(false);
+                        else
+                        {
+                            results = new TranslationResult[count];
+                            for (var i = 0; i < count; i++)
+                                results[i] = await contents[i].TranslateAsync(translate, workToken, context).ConfigureAwait(false);
+                        }
                         await ui.InvokeAsync(() =>
                         {
-                            // Recheck after queuing: cancellation must prevent late writes.
-                            workToken.ThrowIfCancellationRequested();
-                            if (result.Changed)
+                            for (var i = 0; i < count; i++)
                             {
-                                var translated = result.Text.TrimEnd('\r', '\n');
-                                target.Write(settings.BilingualMode ? target.Text + Environment.NewLine + translated : translated,
-                                    settings.BilingualMode);
+                                workToken.ThrowIfCancellationRequested();
+                                var target = targets[start + i];
+                                var content = contents[i];
+                                var result = results[i];
+                                if (result.Changed)
+                                {
+                                    var translated = result.Text.TrimEnd('\r', '\n');
+                                    var prefix = settings.BilingualMode ? target.Text + Environment.NewLine : "";
+                                    target.Write(prefix + translated, settings.BilingualMode);
+                                    content.Apply(result, translated.Length, prefix.Length);
+                                }
+                                summary.Record(result);
+                                // Increment and report on the same UI queue so progress never regresses.
+                                var current = Interlocked.Increment(ref completed);
+                                progress($"OfficeTranslate：已完成 {current}/{summary.Total}");
                             }
-                            summary.Record(result);
-                            // Increment and report on the same UI queue so progress never regresses.
-                            var current = Interlocked.Increment(ref completed);
-                            progress($"OfficeTranslate：已完成 {current}/{summary.Total}");
                         }).ConfigureAwait(false);
                     }
                     catch (Exception ex)
@@ -70,12 +103,15 @@ namespace OfficeTranslate.Core
                             workToken.ThrowIfCancellationRequested();
                             progress($"OfficeTranslate：正在翻译（已完成 0/{summary.Total}）");
                         }).ConfigureAwait(false);
-                    foreach (var target in targets)
+                    for (var start = 0; start < targets.Count;)
                     {
                         await slots.WaitAsync(workToken).ConfigureAwait(false);
                         // Retain only in-flight tasks, even for very large worksheets.
                         pending.RemoveAll(task => task.IsCompleted);
-                        pending.Add(TranslateOneAsync(target));
+                        var count = context?.GroupSize(start, targets.Count, i => targets[i].Text,
+                            i => targets[i].Adjacent) ?? 1;
+                        pending.Add(TranslateGroupAsync(start, count));
+                        start += count;
                     }
                 }
                 catch (OperationCanceledException) when (workToken.IsCancellationRequested) { }

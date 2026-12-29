@@ -26,9 +26,12 @@ namespace OfficeTranslate.Core
     {
         private readonly string _originalText;
         private readonly IReadOnlyList<KeyValuePair<string, string>> _segments;
+        private readonly Dictionary<string, string>? _glossarySources;
 
-        internal ProtectedTranslationText(string originalText, string text, IReadOnlyList<KeyValuePair<string, string>> segments)
+        internal ProtectedTranslationText(string originalText, string text, IReadOnlyList<KeyValuePair<string, string>> segments,
+            Dictionary<string, string>? glossarySources = null)
         {
+            _glossarySources = glossarySources;
             _originalText = originalText;
             Text = text;
             _segments = segments;
@@ -37,6 +40,7 @@ namespace OfficeTranslate.Core
         public string OriginalText => _originalText;
         public string Text { get; }
         public bool HasProtectedSegments => _segments.Count > 0;
+        internal bool HasGlossaryTerms => _glossarySources != null;
         public bool IsFullyProtected => _segments.Count == 1 && Text == _segments[0].Key;
 
         internal bool PreservesProtectedSegmentsInOrder(string candidate)
@@ -78,6 +82,29 @@ namespace OfficeTranslate.Core
 
         public string Restore(string translatedText, bool separateLatinWordBoundaries)
         {
+            var restored = RestoreProtectedText(translatedText, separateLatinWordBoundaries);
+            return HasGlossaryTerms ? ApplyGlossary(restored, separateLatinWordBoundaries) : restored;
+        }
+
+        internal string ApplyGlossary(string text, bool separateLatinWordBoundaries, bool omitGlossary = false)
+        {
+            foreach (var segment in _segments)
+                if (_glossarySources != null && _glossarySources.ContainsKey(segment.Key))
+                    text = ReplaceToken(text, segment.Key, omitGlossary ? string.Empty : segment.Value, separateLatinWordBoundaries);
+            return text;
+        }
+
+        internal string RestoreOriginal(bool omitGlossary)
+        {
+            var result = Text;
+            foreach (var segment in _segments)
+                result = result.Replace(segment.Key, omitGlossary && _glossarySources != null && _glossarySources.ContainsKey(segment.Key)
+                    ? string.Empty : segment.Value);
+            return result;
+        }
+
+        internal string RestoreProtectedText(string translatedText, bool separateLatinWordBoundaries)
+        {
             var restored = translatedText ?? string.Empty;
             foreach (var segment in _segments)
                 restored = NormalizeTokenVariant(restored, segment.Key);
@@ -86,6 +113,21 @@ namespace OfficeTranslate.Core
 
             foreach (var segment in _segments)
             {
+                if (_glossarySources != null && _glossarySources.TryGetValue(segment.Key, out var source))
+                {
+                    // Some providers return the literal term instead of its marker.
+                    if (!restored.Contains(segment.Key))
+                    {
+                        var literal = restored.Contains(source) ? source : segment.Value;
+                        var index = restored.IndexOf(literal, StringComparison.Ordinal);
+                        if (index >= 0)
+                            restored = restored.Remove(index, literal.Length).Insert(index, segment.Key);
+                    }
+                    var position = restored.IndexOf(segment.Key, StringComparison.Ordinal);
+                    if (position < 0 || restored.IndexOf(segment.Key, position + segment.Key.Length, StringComparison.Ordinal) >= 0)
+                        throw new ProtectedContentException("翻译模型未正确保留术语占位符。");
+                    continue;
+                }
                 if (restored.IndexOf(segment.Key, StringComparison.Ordinal) < 0)
                 {
                     var atStart = Text.StartsWith(segment.Key, StringComparison.Ordinal);
@@ -181,15 +223,17 @@ namespace OfficeTranslate.Core
 
     public static class SourceLanguageProtector
     {
-        public static ProtectedTranslationText Protect(string text, string sourceLanguage)
+        public static ProtectedTranslationText Protect(string text, string sourceLanguage) =>
+            Protect(text, sourceLanguage, null);
+
+        internal static ProtectedTranslationText Protect(string text, string sourceLanguage,
+            Dictionary<int, (int Length, string Target)>? glossary)
         {
             if (string.IsNullOrEmpty(text))
                 return new ProtectedTranslationText(text ?? string.Empty, text ?? string.Empty, new KeyValuePair<string, string>[0]);
 
-            if (IsAutomatic(sourceLanguage))
-                return ProtectLayoutSeparators(text);
-
-            if (!ContainsSourceLetter(text, sourceLanguage))
+            var automatic = IsAutomatic(sourceLanguage);
+            if (!automatic && !ContainsSourceLetter(text, sourceLanguage))
             {
                 var wholeToken = CreateUniqueToken(text, new KeyValuePair<string, string>[0], 1);
                 return new ProtectedTranslationText(text, wholeToken,
@@ -198,9 +242,19 @@ namespace OfficeTranslate.Core
 
             var output = new StringBuilder(text.Length);
             var protectedSegments = new List<KeyValuePair<string, string>>();
+            var glossarySources = glossary == null ? null : new Dictionary<string, string>();
             var position = 0;
             while (position < text.Length)
             {
+                if (glossary != null && glossary.TryGetValue(position, out var term))
+                {
+                    var marker = CreateUniqueToken(text, protectedSegments, protectedSegments.Count + 1);
+                    protectedSegments.Add(new KeyValuePair<string, string>(marker, term.Target));
+                    glossarySources!.Add(marker, text.Substring(position, term.Length));
+                    output.Append(marker);
+                    position += term.Length;
+                    continue;
+                }
                 if (TryReadLayoutSeparator(text, position, out var separator))
                 {
                     var layoutToken = CreateUniqueToken(text, protectedSegments, protectedSegments.Count + 1);
@@ -210,7 +264,7 @@ namespace OfficeTranslate.Core
                     continue;
                 }
 
-                if (IsSourceLetter(text[position], sourceLanguage))
+                if (automatic || IsSourceLetter(text[position], sourceLanguage))
                 {
                     output.Append(text[position]);
                     position++;
@@ -228,6 +282,7 @@ namespace OfficeTranslate.Core
                 var containsForeignLetter = false;
                 while (position < text.Length && IsForeignTokenCharacter(text, position, sourceLanguage))
                 {
+                    if (glossary != null && glossary.ContainsKey(position)) break;
                     if (char.IsLetter(text[position]) && !IsSourceLetter(text[position], sourceLanguage))
                         containsForeignLetter = true;
                     position++;
@@ -244,29 +299,7 @@ namespace OfficeTranslate.Core
                 output.Append(token);
             }
 
-            return new ProtectedTranslationText(text, output.ToString(), protectedSegments);
-        }
-
-        private static ProtectedTranslationText ProtectLayoutSeparators(string text)
-        {
-            var output = new StringBuilder(text.Length);
-            var protectedSegments = new List<KeyValuePair<string, string>>();
-            var position = 0;
-            while (position < text.Length)
-            {
-                if (!TryReadLayoutSeparator(text, position, out var separator))
-                {
-                    output.Append(text[position]);
-                    position++;
-                    continue;
-                }
-
-                var token = CreateUniqueToken(text, protectedSegments, protectedSegments.Count + 1);
-                protectedSegments.Add(new KeyValuePair<string, string>(token, separator));
-                output.Append(token);
-                position += separator.Length;
-            }
-            return new ProtectedTranslationText(text, output.ToString(), protectedSegments);
+            return new ProtectedTranslationText(text, output.ToString(), protectedSegments, glossarySources);
         }
 
         private static bool TryReadLayoutSeparator(string text, int position, out string separator)
@@ -286,6 +319,38 @@ namespace OfficeTranslate.Core
                 return true;
             }
             return false;
+        }
+
+        internal static string? DetectSourceLanguage(string text)
+        {
+            int hangul = 0, kana = 0, han = 0, latin = 0, cyrillic = 0, arabic = 0;
+            foreach (var character in text)
+            {
+                if (!char.IsLetter(character)) continue;
+                if (IsHangul(character)) hangul++;
+                else if (IsHiragana(character) || IsKatakana(character)) kana++;
+                else if (IsHan(character) || IsBopomofo(character)) han++;
+                else if (IsLatin(character)) latin++;
+                else if (IsCyrillic(character)) cyrillic++;
+                else if (IsArabic(character)) arabic++;
+            }
+
+            // Kanji and Hanja share Han characters. Attribute them to the
+            // stronger accompanying script, even in a short heading like 設定する.
+            if (kana > 0 && kana >= hangul) kana += han;
+            else if (hangul > 0) hangul += han;
+            var dominant = Math.Max(Math.Max(hangul, kana), Math.Max(han, latin));
+            dominant = Math.Max(dominant, Math.Max(cyrillic, arabic));
+            if (dominant == 0) return null;
+            // Technical headings such as DRAM 억 Gb contain more Latin
+            // letters than Hangul, but only the Korean part is prose.
+            if (latin == dominant && hangul > 0 && text.Length < 20 && !Regex.IsMatch(text, "[a-z]{2,}"))
+                return "韩语";
+            if (hangul == dominant) return "韩语";
+            if (kana == dominant) return "日语";
+            if (han == dominant) return "简体中文";
+            if (latin == dominant) return "英语";
+            return cyrillic == dominant ? "俄语" : "阿拉伯语";
         }
 
         public static bool IsAutomatic(string sourceLanguage)
@@ -311,7 +376,7 @@ namespace OfficeTranslate.Core
             return false;
         }
 
-        private static bool ContainsSourceLetter(string text, string sourceLanguage)
+        internal static bool ContainsSourceLetter(string text, string sourceLanguage)
         {
             foreach (var character in text)
                 if (IsSourceLetter(character, sourceLanguage)) return true;

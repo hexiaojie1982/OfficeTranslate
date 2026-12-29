@@ -269,7 +269,8 @@ namespace OfficeTranslate.WordAddIn
                 {
                     // Office's ambient SynchronizationContext may dispatch to an MTA pool thread.
                     // Use the same explicit STA dispatcher as translation and OCR.
-                    ChatTransport transport = Transport ?? client.ChatAsync;
+                    ChatTransport transport = Transport ?? ((messages, options, budget, output, token) =>
+                        client.ChatAsync(messages, options, budget, output, token, mode));
                     var reply = await _session.SendAsync(context, question, mode, settings, transport,
                         text => QueueOutput(text, cancellation),
                         (i, n) => ui.Invoke(() => { if (!IsDisposed && _pending == cancellation) { if (n == 0) SetStatus("ChatLoading"); else { _statusKey = "ChatChunkProgress"; _statusArgs = new object[] { i, n }; _statusSuffixes.Clear(); RenderStatus(); } } }), cancellation.Token).ConfigureAwait(false);

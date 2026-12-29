@@ -88,8 +88,12 @@ namespace OfficeTranslate.Core
 
     public sealed partial class TranslationClient
     {
+        public Task<ChatReply> ChatAsync(IReadOnlyList<ChatMessage> messages, TranslationSettings settings, int outputTokens,
+            Action<string> replaceOutput, CancellationToken token) =>
+            ChatAsync(messages, settings, outputTokens, replaceOutput, token, ChatMode.Question);
+
         public async Task<ChatReply> ChatAsync(IReadOnlyList<ChatMessage> messages, TranslationSettings settings, int outputTokens,
-            Action<string> replaceOutput, CancellationToken token)
+            Action<string> replaceOutput, CancellationToken token, ChatMode mode)
         {
             if (!Uri.TryCreate(settings.BaseUrl, UriKind.Absolute, out var uri) ||
                 (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) || string.IsNullOrWhiteSpace(settings.Model))
@@ -100,10 +104,11 @@ namespace OfficeTranslate.Core
             Configure(settings);
             var ollama = settings.Provider == ProviderKind.Ollama;
             var endpoint = settings.BaseUrl.TrimEnd('/') + (ollama ? "/api/chat" : "/chat/completions");
+            var parameters = mode == ChatMode.Translate ? settings.TranslationParameters : settings.ChatParameters;
             ChatException? streamingFailure = null;
             if (!ollama)
             {
-                try { return await SendChatAttemptAsync(endpoint, messages, settings, outputTokens, true, replaceOutput, token).ConfigureAwait(false); }
+                try { return await SendChatAttemptAsync(endpoint, messages, settings, parameters, outputTokens, true, replaceOutput, token).ConfigureAwait(false); }
                 catch (ChatException ex) when (!ex.ResponseLimitExceeded && (ex.Failure == ChatFailure.Protocol || ex.Failure == ChatFailure.Network || ex.Failure == ChatFailure.StreamUnsupported))
                 {
                     token.ThrowIfCancellationRequested();
@@ -111,7 +116,7 @@ namespace OfficeTranslate.Core
                     replaceOutput("");
                 }
             }
-            try { return await SendChatAttemptAsync(endpoint, messages, settings, outputTokens, false, replaceOutput, token).ConfigureAwait(false); }
+            try { return await SendChatAttemptAsync(endpoint, messages, settings, parameters, outputTokens, false, replaceOutput, token).ConfigureAwait(false); }
             catch (ChatException ex) when (streamingFailure != null)
             {
                 // Preserve both attempts using only controlled diagnostics, never response bodies.
@@ -120,7 +125,7 @@ namespace OfficeTranslate.Core
         }
 
         private async Task<ChatReply> SendChatAttemptAsync(string endpoint, IReadOnlyList<ChatMessage> messages,
-            TranslationSettings settings, int outputTokens, bool streaming, Action<string> output, CancellationToken token)
+            TranslationSettings settings, FunctionParameters parameters, int outputTokens, bool streaming, Action<string> output, CancellationToken token)
         {
             var ollama = settings.Provider == ProviderKind.Ollama;
             var body = new Dictionary<string, object> {
@@ -132,8 +137,9 @@ namespace OfficeTranslate.Core
             else
             {
                 body["temperature"] = 0.2; body["max_tokens"] = outputTokens;
+                if (settings.UseFunctionParameters) ApplyFunctionParameters(body, parameters);
                 // Same provider policy as translation, for BOTH stream and recovery requests.
-                // Do not send this extension to vLLM or other compatible servers.
+                // The DeepSeek thinking field is specific to the official endpoint.
                 if (IsOfficialDeepSeekEndpoint(settings.BaseUrl)) body["thinking"] = new { type = "disabled" };
             }
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))

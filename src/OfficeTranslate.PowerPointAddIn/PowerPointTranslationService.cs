@@ -1,6 +1,7 @@
 using Office = Microsoft.Office.Core;
 using PowerPoint = Microsoft.Office.Interop.PowerPoint;
 using OfficeTranslate.Core;
+using OfficeTranslate.AddInShared;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -40,27 +41,44 @@ namespace OfficeTranslate.PowerPointAddIn
                 var total = targets.Count + images.Count;
                 var summary = Summary = new TranslationTaskSummary(total);
                 ui.LogProbe("text_loop_before");
+                var context = new TranslationClient.ContextTranslator(client, settings);
+                TranslationResult[] group = Array.Empty<TranslationResult>();
+                var groupStart = 0;
                 for (var i = 0; i < targets.Count; i++)
                 {
                     token.ThrowIfCancellationRequested();
                     progress($"OfficeTranslate：正在翻译 {i + 1}/{total}");
-                    var result = await client.TranslateDetailedAsync(targets[i].Text, settings, token);
+                    var target = targets[i];
+                    if (i >= groupStart + group.Length)
+                    {
+                        groupStart = i;
+                        var count = context.GroupSize(i, targets.Count, index => targets[index].Content.MergeableText,
+                            index => !targets[index].StartsSlide);
+                        if (count == 1)
+                            group = new[] { await target.Content.TranslateAsync(
+                                (text, cancellation) => client.TranslateDetailedAsync(text, settings, cancellation), token, context) };
+                        else
+                        {
+                            var texts = new string[count];
+                            for (var j = 0; j < count; j++) texts[j] = targets[i + j].Content.Text;
+                            group = await context.TranslateGroupAsync(texts, token);
+                        }
+                    }
+                    var result = group[i - groupStart];
                     token.ThrowIfCancellationRequested();
                     if (result.Changed)
                     {
-                        var translated = result.Text.TrimEnd('\r', '\n');
                         // M2: the writeback touches the PowerPoint object
                         // model, so it runs on the Office UI (STA) thread
                         // explicitly instead of on whatever thread the network
                         // await resumed on.
-                        var target = targets[i];
                         await ui.InvokeAsync(() =>
                         {
                             // N3: re-check inside the queued UI callback. The
                             // token may have been cancelled after the
                             // pre-queue check but before this callback ran.
                             token.ThrowIfCancellationRequested();
-                            target.Write(settings.BilingualMode ? target.Text + "\r" + translated : translated);
+                            target.Write(result, settings.BilingualMode);
                         });
                     }
                     summary.Record(result);
@@ -542,8 +560,15 @@ namespace OfficeTranslate.PowerPointAddIn
         {
             var result = new List<Target>();
             foreach (PowerPoint.Slide slide in _powerPoint.ActivePresentation.Slides)
-                foreach (PowerPoint.Shape shape in slide.Shapes) AddShape(shape, result);
+                AddSlide(slide, result);
             return result;
+        }
+
+        private static void AddSlide(PowerPoint.Slide slide, List<Target> result)
+        {
+            var first = result.Count;
+            foreach (PowerPoint.Shape shape in slide.Shapes) AddShape(shape, result);
+            if (first < result.Count) result[first].StartsSlide = true;
         }
 
         private List<Target> ReadSelection()
@@ -563,7 +588,7 @@ namespace OfficeTranslate.PowerPointAddIn
                     }
                 }
                 catch (COMException) { }
-                AddRange(selection.TextRange, result); return result;
+                AddRange(selection.TextRange2, result); return result;
             }
             if (selection.Type == PowerPoint.PpSelectionType.ppSelectionShapes)
             {
@@ -576,7 +601,7 @@ namespace OfficeTranslate.PowerPointAddIn
             else if (selection.Type == PowerPoint.PpSelectionType.ppSelectionSlides)
             {
                 foreach (PowerPoint.Slide slide in selection.SlideRange)
-                    foreach (PowerPoint.Shape shape in slide.Shapes) AddShape(shape, result);
+                    AddSlide(slide, result);
             }
             return result;
         }
@@ -637,27 +662,33 @@ namespace OfficeTranslate.PowerPointAddIn
                 return;
             }
             if (shape.HasTextFrame == Office.MsoTriState.msoTrue && shape.TextFrame.HasText == Office.MsoTriState.msoTrue)
-                AddRange(shape.TextFrame.TextRange, result);
-        }
-
-        private static void AddRange(PowerPoint.TextRange range, List<Target> result)
-        {
-            var text = range.Text?.TrimEnd('\r', '\n') ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(text, value => range.Text = value));
+                AddRange(shape.TextFrame2.TextRange, result);
         }
 
         private static void AddRange(Office.TextRange2 range, List<Target> result)
         {
             var text = range.Text?.TrimEnd('\r', '\n') ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(text, value => range.Text = value));
+            if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(range, text));
         }
 
         private sealed class Target
         {
-            private readonly Action<string> _write;
-            public Target(string text, Action<string> write) { Text = text; _write = write; }
-            public string Text { get; }
-            public void Write(string value) => _write(value);
+            private readonly Office.TextRange2 _range;
+            public Target(Office.TextRange2 range, string text)
+            {
+                _range = range;
+                Content = ShapeTextFormatting.Capture(range, text);
+            }
+            public bool StartsSlide { get; set; }
+            public FormattedText Content { get; }
+            public string Text => Content.Text;
+            public void Write(TranslationResult result, bool bilingual)
+            {
+                var translated = result.Text.TrimEnd('\r', '\n');
+                var prefix = bilingual ? Text + "\r" : "";
+                _range.Text = prefix + translated;
+                Content.Apply(result, translated.Length, prefix.Length);
+            }
         }
     }
 }

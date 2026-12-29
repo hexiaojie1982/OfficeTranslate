@@ -6,6 +6,7 @@ using System.Runtime.Remoting;
 using System.Runtime.Remoting.Messaging;
 using System.Runtime.Remoting.Proxies;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using OfficeTranslate.Core;
 
 namespace OfficeTranslate.Tests
 {
@@ -70,11 +71,13 @@ namespace OfficeTranslate.Tests
             public object TextShape(string text, bool ocr, Action<string> write, bool forbidText = false)
             {
                 var shapeType = Type("Shape");
-                var frameType = shapeType.GetProperty(Name == "Excel" ? "TextFrame2" : "TextFrame")!.PropertyType;
+                var frameType = shapeType.GetProperty("TextFrame2")!.PropertyType;
                 var rangeType = frameType.GetProperty("TextRange")!.PropertyType;
-                var range = Proxy(rangeType, call =>
+                object? range = null;
+                range = Proxy(rangeType, call =>
                 {
                     if (call.MethodName == "get_Text") return text;
+                    if (call.MethodName == "get_Runs") return range!;
                     if (call.MethodName == "set_Text") { write((string)call.Args[0]); return null; }
                     return Unexpected(call);
                 });
@@ -92,7 +95,13 @@ namespace OfficeTranslate.Tests
                     if (call.MethodName == "get_HasTable") return EnumProperty(shapeType, "HasTable", "msoFalse");
                     if (forbidText) return Unexpected(call);
                     if (call.MethodName == "get_HasTextFrame") return EnumProperty(shapeType, "HasTextFrame", "msoTrue");
-                    if (call.MethodName == "get_TextFrame" || call.MethodName == "get_TextFrame2") return frame;
+                    if (call.MethodName == "get_TextFrame2") return frame;
+                    if (call.MethodName == "get_TextFrame")
+                    {
+                        var legacy = shapeType.GetProperty("TextFrame")!.PropertyType;
+                        return Proxy(legacy, member => member.MethodName == "get_HasText"
+                            ? EnumProperty(legacy, "HasText", "msoTrue") : Unexpected(member));
+                    }
                     return Unexpected(call);
                 });
             }
@@ -169,7 +178,8 @@ namespace OfficeTranslate.Tests
                 Assert.AreEqual(1, targets.Count);
                 var target = targets[0]!;
                 Assert.AreEqual(source, target.GetType().GetProperty("Text")!.GetValue(target));
-                target.GetType().GetMethod("Write")!.Invoke(target, Name == "Excel" ? new object[] { "译文", false } : new object[] { "译文" });
+                if (Name == "Excel") ((ExcelTextTarget)target).Write("译文", false);
+                else target.GetType().GetMethod("Write")!.Invoke(target, new object[] { TranslationResult.Translated("译文"), false });
                 assertWritten();
             }
         }

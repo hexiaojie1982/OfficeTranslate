@@ -48,7 +48,7 @@ namespace OfficeTranslate.Tests
             }
             Assert.AreEqual(1, handler.Requests.Count);
             var request = handler.Requests[0]; Assert.AreEqual(8192, request["max_tokens"]);
-            Assert.AreEqual(0.1, Convert.ToDouble(request["temperature"])); Assert.AreEqual("image-model", request["model"]);
+            Assert.AreEqual(0.3, Convert.ToDouble(request["temperature"])); Assert.AreEqual("image-model", request["model"]);
             Assert.IsTrue(request.ContainsKey("response_format"));
             var body = Json.Serialize(request);
             foreach (var needle in new[] { "逐行逐块", "小字", "表格各单元格", "边缘文字", "只翻译其中属于韩语", "STYLE_TEST", "GLOSSARY_TEST", "bbox" })
