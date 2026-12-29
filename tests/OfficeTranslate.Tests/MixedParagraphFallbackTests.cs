@@ -107,13 +107,18 @@ namespace OfficeTranslate.Tests
         [DataRow("\u2029")]
         public async Task Fallback_PreservesSeparatorsBlankParagraphsAndEdgeWhitespace(string separator)
         {
-            var source = separator + "  " + Sources[0] + "\t" + separator + " \t" + separator + Sources[1] + separator;
+            var prose = "  " + Sources[0] + "\t" + separator + Sources[1];
+            var blank = separator + " \t" + separator;
+            var source = separator + prose + blank + Sources[2] + separator;
             var handler = new Handler(ProviderKind.OpenAiCompatible, (input, call) => call <= 2 ? WholeFailure(input) : ParagraphOutput(input));
             using (var client = new TranslationClient(handler))
             {
                 var result = await client.TranslateDetailedAsync(source, Settings(), CancellationToken.None);
-                Assert.AreEqual(separator + "  " + Outputs[0] + "\t" + separator + " \t" + separator + Outputs[1] + separator, result.Text);
-                Assert.AreEqual(4, handler.Inputs.Count); Assert.IsFalse(result.NeedsReview);
+                Assert.AreEqual(separator + "  " + Outputs[0] + "\t" + separator + Outputs[1] + blank + Outputs[2] + separator, result.Text);
+                Assert.AreEqual(prose, handler.Inputs[0]);
+                Assert.AreEqual(5, handler.Inputs.Count);
+                Assert.AreEqual(2, result.FallbackTranslatedParagraphs);
+                Assert.IsFalse(result.NeedsReview);
             }
         }
 
