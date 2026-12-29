@@ -4,6 +4,7 @@ using OfficeTranslate.Core;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -1728,35 +1729,64 @@ namespace OfficeTranslate.WordAddIn
 
         private static void WriteTarget(Target target, string translatedText, bool bilingual)
         {
-            if (target.Shape != null)
-            {
-                var textRange = target.Shape.TextFrame.TextRange;
-                if (bilingual)
-                {
-                    var insertion = ToTarget(textRange).Range!.Duplicate;
-                    insertion.Collapse(WdCollapseDirection.wdCollapseEnd);
-                    insertion.InsertAfter("\r" + translatedText);
-                }
-                else
-                {
-                    // Preserve the box's base character/paragraph formatting;
-                    // translation cannot map arbitrary mixed runs one-to-one.
-                    var first = textRange.Characters[1];
-                    var font = first.Font.Duplicate;
-                    var paragraph = first.ParagraphFormat.Duplicate;
-                    textRange.Text = translatedText;
-                    textRange.Font = font;
-                    textRange.ParagraphFormat = paragraph;
-                }
-                return;
-            }
+            var range = target.Shape?.TextFrame.TextRange ?? target.Range!;
             if (bilingual)
             {
-                var insertion = target.Range!.Duplicate;
+                var insertion = target.Shape == null ? range.Duplicate : ToTarget(range).Range!;
                 insertion.Collapse(WdCollapseDirection.wdCollapseEnd);
                 insertion.InsertAfter("\r" + translatedText);
+                return;
             }
-            else target.Range!.Text = translatedText;
+
+            var paragraph = target.Shape == null ? null : range.Characters[1].ParagraphFormat.Duplicate;
+            var start = range.Start;
+            var source = StripMarks(range.Text ?? string.Empty);
+            var segment = range.Duplicate;
+            var runs = new List<(int End, Font Font)>();
+            for (var offset = 0; offset < source.Length;)
+            {
+                segment.SetRange(start + offset, start + offset);
+                segment.MoveEnd(WdUnits.wdCharacterFormatting, 1);
+                var end = segment.End - start;
+                if (end <= offset || end > source.Length)
+                {
+                    end = Math.Min(source.Length, Math.Max(offset + 1, end));
+                    segment.End = start + end;
+                }
+                runs.Add((end, segment.Font.Duplicate));
+                offset = end;
+            }
+
+            range.Text = translatedText;
+            if (paragraph != null) range.ParagraphFormat = paragraph;
+            if (runs.Count == 0 || translatedText.Length == 0) return;
+            if (runs.Count == 1)
+            {
+                range.Font = runs[0].Font;
+                return;
+            }
+
+            // Map cumulative boundaries so rounding never loses text or splits a surrogate pair.
+            var original = StringInfo.ParseCombiningCharacters(source);
+            var characters = StringInfo.ParseCombiningCharacters(translatedText);
+            var consumed = 0;
+            var previous = 0;
+            for (var i = 0; i < runs.Count; i++)
+            {
+                while (consumed < original.Length && original[consumed] < runs[i].End) consumed++;
+                var boundary = (int)Math.Round((double)consumed * characters.Length / original.Length,
+                    MidpointRounding.AwayFromZero);
+                if (characters.Length >= runs.Count)
+                {
+                    // Reserve one character for each remaining run when possible.
+                    boundary = Math.Max(previous + 1, Math.Min(boundary, characters.Length - runs.Count + i + 1));
+                }
+                if (boundary == previous) continue;
+                var end = boundary == characters.Length ? translatedText.Length : characters[boundary];
+                segment.SetRange(start + characters[previous], start + end);
+                segment.Font = runs[i].Font;
+                previous = boundary;
+            }
         }
 
         private List<Target> ReadDocumentParagraphs()
