@@ -288,6 +288,34 @@ namespace OfficeTranslate.Core
             return false;
         }
 
+        internal static string? DetectSourceLanguage(string text)
+        {
+            int hangul = 0, kana = 0, han = 0, latin = 0, cyrillic = 0, arabic = 0;
+            foreach (var character in text)
+            {
+                if (!char.IsLetter(character)) continue;
+                if (IsHangul(character)) hangul++;
+                else if (IsHiragana(character) || IsKatakana(character)) kana++;
+                else if (IsHan(character) || IsBopomofo(character)) han++;
+                else if (IsLatin(character)) latin++;
+                else if (IsCyrillic(character)) cyrillic++;
+                else if (IsArabic(character)) arabic++;
+            }
+
+            // Kanji and Hanja share Han characters. Attribute them to the
+            // stronger accompanying script, even in a short heading like 設定する.
+            if (kana > 0 && kana >= hangul) kana += han;
+            else if (hangul > 0) hangul += han;
+            var dominant = Math.Max(Math.Max(hangul, kana), Math.Max(han, latin));
+            dominant = Math.Max(dominant, Math.Max(cyrillic, arabic));
+            if (dominant == 0) return null;
+            if (hangul == dominant) return "韩语";
+            if (kana == dominant) return "日语";
+            if (han == dominant) return "简体中文";
+            if (latin == dominant) return "英语";
+            return cyrillic == dominant ? "俄语" : "阿拉伯语";
+        }
+
         public static bool IsAutomatic(string sourceLanguage)
         {
             return string.IsNullOrWhiteSpace(sourceLanguage) || sourceLanguage == "自动检测";

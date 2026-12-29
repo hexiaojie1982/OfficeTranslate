@@ -77,7 +77,7 @@ namespace OfficeTranslate.Core
             if (TranslationSessionCache.TryGet(cacheKey, out var cached))
                 return TranslationResult.Cached(cached);
 
-            var chunks = SplitTranslatableRuns(text, settings.MaxCharactersPerChunk);
+            var chunks = SplitTranslatableRuns(text, settings);
             var output = new StringBuilder();
             var anyChanged = false;
             var anyTranslated = false;
@@ -89,7 +89,7 @@ namespace OfficeTranslate.Core
             foreach (var chunk in chunks)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var result = await TranslateChunkAsync(chunk, settings, cancellationToken).ConfigureAwait(false);
+                var result = await TranslateChunkAsync(chunk.Text, chunk.SourceLanguage, settings, cancellationToken).ConfigureAwait(false);
                 output.Append(result.Text);
                 anyChanged |= result.Changed;
                 anyTranslated |= !result.SkippedNoSource;
@@ -151,11 +151,11 @@ namespace OfficeTranslate.Core
                 var model = string.IsNullOrWhiteSpace(settings.ImageModel) ? settings.Model : settings.ImageModel;
                 var automaticImageSource = SourceLanguageProtector.IsAutomatic(settings.SourceLanguage);
                 var imageSource = automaticImageSource
-                    ? "自动识别文字语言，并将所有识别出的语言翻译成目标语言"
+                    ? "将图片中的全部文字翻译成目标语言"
                     : "图片可能包含多种语言。只翻译其中属于" + settings.SourceLanguage + "的文字；其他语言必须在 translation 字段中逐字原样保留，不得翻译、改写、调整大小写或删除";
                 var imageGlossary = string.IsNullOrWhiteSpace(settings.Glossary) ? "" : " 必须遵循术语表：" + settings.Glossary;
                 var prompt = "图片本身就是本次需要处理的内容，请立即同时完成 OCR 和翻译，不要要求用户再发送文字。" +
-                    imageSource + "，目标语言是" + settings.TargetLanguage + "。对于混合语言区域，只替换属于指定源语言的部分。" +
+                    imageSource + "，目标语言是" + settings.TargetLanguage + "。" +
                     "每个文字区域必须同时填写 source 原文和 translation 译文，translation 不得留空。" +
                     "从上到下、逐行逐块扫描整张图片，完整枚举所有可辨识文字，包括小字、密集段落、表格各单元格、注释、标题、页脚及四周边缘文字。" +
                     "不得只返回主要段落，不得摘要、漏掉后半部分或合并后删减内容。邻近同一段可合为一个区域以节省重复坐标，但 source 和 translation 必须完整保留全部行。" +
@@ -296,16 +296,16 @@ namespace OfficeTranslate.Core
             }
         }
 
-        private async Task<TranslationResult> TranslateChunkAsync(string text, TranslationSettings settings, CancellationToken token)
+        private async Task<TranslationResult> TranslateChunkAsync(string text, string? sourceLanguage, TranslationSettings settings, CancellationToken token)
         {
-            if (!HasLetters(text)) return TranslationResult.Skipped(text);
+            if (sourceLanguage == null || !HasLetters(text)) return TranslationResult.Skipped(text);
             var protectedText = SourceLanguageProtector.Protect(text, settings.SourceLanguage);
             if (protectedText.IsFullyProtected) return TranslationResult.Skipped(text);
 
             if (protectedText.HasProtectedSegments)
-                return await TranslateMixedLanguageChunkAsync(text, protectedText, settings, token).ConfigureAwait(false);
+                return await TranslateMixedLanguageChunkAsync(text, protectedText, sourceLanguage, settings, token).ConfigureAwait(false);
 
-            var prompt = GetPromptDescriptor(settings, PromptMode.Direct);
+            var prompt = GetPromptDescriptor(settings, sourceLanguage, PromptMode.Direct);
             var response = await SendTranslationRequestAsync(text, prompt, settings, token).ConfigureAwait(false);
             var translated = response.Content;
             // A response cut off by the output token limit is never treated as a
@@ -313,14 +313,14 @@ namespace OfficeTranslate.Core
             if (!response.Truncated && !IsPromptEcho(text, translated, settings) &&
                 IsCompleteTranslation(text, translated, settings))
                 return TranslationResult.Translated(translated);
-            return await RetryUnchangedChunkAsync(text, protectedText, settings, token).ConfigureAwait(false);
+            return await RetryUnchangedChunkAsync(text, protectedText, sourceLanguage, settings, token).ConfigureAwait(false);
         }
 
-        private async Task<TranslationResult> TranslateMixedLanguageChunkAsync(string original, ProtectedTranslationText protectedText, TranslationSettings settings, CancellationToken token)
+        private async Task<TranslationResult> TranslateMixedLanguageChunkAsync(string original, ProtectedTranslationText protectedText, string sourceLanguage, TranslationSettings settings, CancellationToken token)
         {
             // Translating the intact paragraph gives the model enough context and is much faster than
             // translating dozens of tiny pieces. Protected foreign terms are then verified in order.
-            var directPrompt = GetPromptDescriptor(settings, PromptMode.Direct);
+            var directPrompt = GetPromptDescriptor(settings, sourceLanguage, PromptMode.Direct);
             var directResponse = await SendTranslationRequestAsync(original, directPrompt, settings, token).ConfigureAwait(false);
             var direct = directResponse.Content;
             if (!directResponse.Truncated && !IsPromptEcho(original, direct, settings) &&
@@ -329,7 +329,7 @@ namespace OfficeTranslate.Core
 
             // Retry at most once. The fallback protects foreign terms with placeholders while still
             // translating the whole paragraph, so it keeps context without multiplying API calls.
-            var protectedPrompt = GetPromptDescriptor(settings, PromptMode.Protected);
+            var protectedPrompt = GetPromptDescriptor(settings, sourceLanguage, PromptMode.Protected);
             var protectedResponse = await SendTranslationRequestAsync(protectedText.Text, protectedPrompt, settings, token, true).ConfigureAwait(false);
             var protectedResult = protectedResponse.Content;
             if (IsPromptEcho(original, protectedResult, settings))
@@ -377,7 +377,7 @@ namespace OfficeTranslate.Core
                 while (end > start && char.IsWhiteSpace(part[end - 1])) end--;
                 var paragraph = part.Substring(start, end - start);
                 TranslationResult result;
-                try { result = await TranslateChunkAsync(paragraph, settings, token).ConfigureAwait(false); }
+                try { result = await TranslateChunkAsync(paragraph, settings.SourceLanguage, settings, token).ConfigureAwait(false); }
                 catch (EmptyTranslationResponseException)
                 {
                     // Keep a locally invalid paragraph, not an entire otherwise
@@ -398,9 +398,9 @@ namespace OfficeTranslate.Core
                 : TranslationResult.Unchanged(original, review, echoReviews);
         }
 
-        private async Task<TranslationResult> RetryUnchangedChunkAsync(string original, ProtectedTranslationText protectedText, TranslationSettings settings, CancellationToken token)
+        private async Task<TranslationResult> RetryUnchangedChunkAsync(string original, ProtectedTranslationText protectedText, string sourceLanguage, TranslationSettings settings, CancellationToken token)
         {
-            var strictPrompt = GetPromptDescriptor(settings, PromptMode.Strict);
+            var strictPrompt = GetPromptDescriptor(settings, sourceLanguage, PromptMode.Strict);
             var response = await SendTranslationRequestAsync(protectedText.Text, strictPrompt, settings, token, true).ConfigureAwait(false);
             var retried = response.Content;
             if (string.IsNullOrWhiteSpace(retried))
@@ -800,11 +800,12 @@ namespace OfficeTranslate.Core
             new { role = "system", content = prompt }, new { role = "user", content = text }
         };
 
-        private static PromptDescriptor GetPromptDescriptor(TranslationSettings settings, PromptMode mode)
+        private static PromptDescriptor GetPromptDescriptor(TranslationSettings settings, string sourceLanguage, PromptMode mode)
         {
             var descriptorKey = string.Join("\u001F", new[]
             {
                 mode.ToString(),
+                sourceLanguage,
                 settings.SourceLanguage ?? string.Empty,
                 settings.TargetLanguage ?? string.Empty,
                 settings.CustomInstructions ?? string.Empty,
@@ -812,14 +813,14 @@ namespace OfficeTranslate.Core
             });
             return PromptDescriptors.GetOrAdd(descriptorKey, _ =>
             {
-                var prompt = BuildPrompt(settings, mode == PromptMode.Protected);
+                var prompt = BuildPrompt(settings, sourceLanguage, mode == PromptMode.Protected);
                 if (mode == PromptMode.Strict)
                     prompt += "\n重要：上一次结果没有完成翻译。本次必须将输入中的源语言内容实际转换为目标语言；不得原样返回输入，不得返回空内容。";
                 return new PromptDescriptor(prompt, "ot-" + TranslationSessionCache.Hash(prompt));
             });
         }
 
-        private static string BuildPrompt(TranslationSettings s, bool protectedPlaceholders)
+        private static string BuildPrompt(TranslationSettings s, string sourceLanguage, bool protectedPlaceholders)
         {
             var glossary = string.IsNullOrWhiteSpace(s.Glossary) ? "" : "\n必须遵循以下术语表（每行 source=target）：\n" + s.Glossary;
             var spacing = CjkLoanwordSpacingInstruction(s);
@@ -829,13 +830,13 @@ namespace OfficeTranslate.Core
                 var automaticProtection = protectedPlaceholders
                     ? "形如 ⟦OT_KEEP_0001⟧ 的内容代表受保护的换行或版式标记，必须原样、按原顺序和原位置保留。"
                     : string.Empty;
-                return $"你是专业翻译。自动识别输入的源语言，将输入完整翻译成{s.TargetLanguage}。{automaticProtection}{targetOutput}只输出译文，不解释，不添加标题；保留换行、编号和占位符。{spacing}{s.CustomInstructions}{glossary}";
+                return $"你是专业翻译。将输入中的{sourceLanguage}内容翻译成{s.TargetLanguage}。{automaticProtection}{targetOutput}只输出译文，不解释，不添加标题；保留换行、编号和占位符。{spacing}{s.CustomInstructions}{glossary}";
             }
 
             var protection = protectedPlaceholders
                 ? "形如 ⟦OT_KEEP_0001⟧ 的内容是已保护原文，必须原样、按原顺序和原位置保留。"
                 : "已经是其他语言的单词、缩写、型号、数字、单位、网址和代码保持原样。";
-            return $"你是专业翻译。将输入中的{s.SourceLanguage}内容翻译成{s.TargetLanguage}；{protection}" +
+            return $"你是专业翻译。将输入中的{sourceLanguage}内容翻译成{s.TargetLanguage}；{protection}" +
                 $"{targetOutput}只输出完整译文，不解释，不附带原文或标题；保留换行和编号。{spacing}{s.CustomInstructions}{glossary}";
         }
 
@@ -914,35 +915,36 @@ namespace OfficeTranslate.Core
 
         // Keep adjacent prose together for context. A skipped paragraph and its
         // surrounding separators must never be rewritten by the model.
-        private static IEnumerable<string> SplitTranslatableRuns(string text, int max)
+        private static IEnumerable<(string Text, string? SourceLanguage)> SplitTranslatableRuns(
+            string text, TranslationSettings settings)
         {
+            var automatic = SourceLanguageProtector.IsAutomatic(settings.SourceLanguage);
             var parts = ParagraphSeparators.Split(text);
-            if (parts.Length == 1)
-            {
-                foreach (var chunk in Split(text, max)) yield return chunk;
-                yield break;
-            }
-
             var run = new StringBuilder();
+            string? runLanguage = null;
             for (var i = 0; i < parts.Length; i += 2)
             {
-                var translate = HasLetters(parts[i]);
-                if (!translate && run.Length > 0)
+                var language = automatic ? SourceLanguageProtector.DetectSourceLanguage(parts[i])
+                    : HasLetters(parts[i]) ? settings.SourceLanguage : null;
+                if (run.Length > 0 && language != runLanguage)
                 {
-                    foreach (var chunk in Split(run.ToString(), max)) yield return chunk;
+                    foreach (var chunk in Split(run.ToString(), settings.MaxCharactersPerChunk))
+                        yield return (chunk, runLanguage);
                     run.Clear();
                 }
-                if (i > 0 && run.Length == 0) yield return parts[i - 1];
-                if (!translate)
+                if (i > 0 && run.Length == 0) yield return (parts[i - 1], null);
+                if (language == null)
                 {
-                    yield return parts[i];
+                    yield return (parts[i], null);
                     continue;
                 }
+                runLanguage = language;
                 if (run.Length > 0) run.Append(parts[i - 1]);
                 run.Append(parts[i]);
             }
             if (run.Length > 0)
-                foreach (var chunk in Split(run.ToString(), max)) yield return chunk;
+                foreach (var chunk in Split(run.ToString(), settings.MaxCharactersPerChunk))
+                    yield return (chunk, runLanguage);
         }
 
         private static IEnumerable<string> Split(string text, int max)

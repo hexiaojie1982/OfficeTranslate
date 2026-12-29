@@ -83,9 +83,9 @@ namespace OfficeTranslate.Tests
                 await client.RecognizeImageAsync(new byte[] { 1, 2, 3 }, settings, Token);
                 await client.TranslateImageAsync(new byte[] { 1, 2, 3 }, settings, Token);
             }
-            // Captured from the 2.3.9 client, including field order and UTF-8 encoding.
+            // Verify the exact request bytes, including the locally resolved language pair.
             CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(
-                @"{""model"":""qwen4"",""temperature"":0.1,""max_tokens"":256,""messages"":[{""role"":""system"",""content"":""你是专业翻译。自动识别输入的源语言，将输入完整翻译成简体中文。译文正文必须使用简体中文书写。只输出译文，不解释，不添加标题；保留换行、编号和占位符。""},{""role"":""user"",""content"":""Hello""}]}"), handler.Bodies[0]);
+                @"{""model"":""qwen4"",""temperature"":0.1,""max_tokens"":256,""messages"":[{""role"":""system"",""content"":""你是专业翻译。将输入中的英语内容翻译成简体中文。译文正文必须使用简体中文书写。只输出译文，不解释，不添加标题；保留换行、编号和占位符。""},{""role"":""user"",""content"":""Hello""}]}"), handler.Bodies[0]);
             CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(
                 @"{""model"":""qwen4"",""messages"":[{""role"":""user"",""content"":""Hello""}],""stream"":true,""temperature"":0.2,""max_tokens"":512}"), handler.Bodies[1]);
             foreach (var bytes in handler.Bodies.Skip(2))

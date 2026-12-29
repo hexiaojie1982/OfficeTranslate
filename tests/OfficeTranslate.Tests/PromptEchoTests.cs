@@ -43,6 +43,57 @@ namespace OfficeTranslate.Tests
         };
 
         [DataTestMethod]
+        [DataRow("오늘 회의는 오후 세 시에 시작합니다.", "韩语", "简体中文", "今天的会议下午三点开始。")]
+        [DataRow("会议下午三点开始。", "简体中文", "英语", "The meeting starts at three.")]
+        [DataRow("The meeting starts at three.", "英语", "简体中文", "会议下午三点开始。")]
+        [DataRow("会議は午後三時に始まります。", "日语", "简体中文", "会议下午三点开始。")]
+        [DataRow("네", "韩语", "简体中文", "是")]
+        [DataRow("中", "简体中文", "英语", "Middle")]
+        [DataRow("I", "英语", "简体中文", "我")]
+        [DataRow("あ", "日语", "简体中文", "啊")]
+        [DataRow("設定を", "日语", "简体中文", "设置")]
+        [DataRow("1. 완료!", "韩语", "简体中文", "1. 完成！")]
+        [DataRow("A한", "韩语", "简体中文", "A韩")]
+        [DataRow("OK (中)", "英语", "简体中文", "好（中）")]
+        public async Task AutomaticSourceSendsExplicitPair(string source, string language, string target, string expected)
+        {
+            var handler = new Handler { Reply = _ => expected };
+            var settings = Settings();
+            settings.TargetLanguage = target;
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                Assert.AreEqual(expected, result.Text);
+                CollectionAssert.AreEqual(new[] { source }, handler.Inputs);
+                AssertPair(handler.Prompts[0], language, target);
+                Assert.AreEqual("自动检测", settings.SourceLanguage);
+            }
+        }
+
+        private static void AssertPair(string prompt, string language, string target)
+        {
+            StringAssert.Contains(prompt, $"将输入中的{language}内容翻译成{target}");
+            Assert.IsFalse(prompt.Contains("自动") || prompt.Contains("识别") || prompt.Contains("检测"));
+        }
+
+        [TestMethod]
+        public async Task AutomaticSourceSeparatesLanguagesAndKeepsPairOnProtectedRetry()
+        {
+            var handler = new Handler();
+            handler.Reply = prompt => handler.Inputs.Count == 1 ? prompt :
+                handler.Inputs.Count == 2 ? "标题⟦OT_KEEP_0001⟧摘要" : "结束";
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync("제목\r요약\r\nEnd", Settings(), CancellationToken.None);
+                Assert.AreEqual("标题\r摘要\r\n结束", result.Text);
+                Assert.AreEqual(3, handler.Prompts.Count);
+                AssertPair(handler.Prompts[0], "韩语", "简体中文");
+                AssertPair(handler.Prompts[1], "韩语", "简体中文");
+                AssertPair(handler.Prompts[2], "英语", "简体中文");
+            }
+        }
+
+        [DataTestMethod]
         [DataRow("  12345  ")]
         [DataRow("−１,２３４.５６%")]
         [DataRow("Ⅳ ½ ²")]
@@ -104,6 +155,7 @@ namespace OfficeTranslate.Tests
                 Assert.AreEqual("标题", result.Text);
                 Assert.IsFalse(result.NeedsReview);
                 Assert.AreEqual(0, result.PromptEchoReviews);
+                AssertPair(handler.Prompts[1], "英语", "简体中文");
                 StringAssert.Contains(handler.Prompts[1], "上一次结果没有完成翻译");
                 var cached = await client.TranslateDetailedAsync("Title", settings, CancellationToken.None);
                 Assert.IsTrue(cached.FromCache);

@@ -30,11 +30,11 @@ namespace OfficeTranslate.WordAddIn
             ["FunctionEffort"] = new[] { "推理强度", "推理強度", "추론 강도", "推論強度", "Reasoning effort" },
             ["FunctionPreserve"] = new[] { "保留思考", "保留思考", "사고 과정 유지", "思考を保持", "Preserve thinking" },
             ["FunctionChangelog"] = new[] {
-                "OfficeTranslate 2.3.12.0\r\n• 跳过纯数字、符号或空白段落。模型重复返回翻译指令时保留原文并标记待检查。\r\n\r\n",
-                "OfficeTranslate 2.3.12.0\r\n• 跳過純數字、符號或空白段落。模型重複返回翻譯指令時保留原文並標記待檢查。\r\n\r\n",
-                "OfficeTranslate 2.3.12.0\r\n• 숫자, 기호 또는 공백으로만 된 단락을 건너뜁니다. 모델이 번역 지시문을 반복하면 원문을 유지하고 검토 대상으로 표시합니다.\r\n\r\n",
-                "OfficeTranslate 2.3.12.0\r\n• 数字、記号、空白だけの段落をスキップします。モデルが翻訳指示を繰り返した場合は原文を保持し、要確認と表示します。\r\n\r\n",
-                "OfficeTranslate 2.3.12.0\r\n• Skip paragraphs containing only numbers, symbols or whitespace. If the model repeats translation instructions, keep the original and flag it for review.\r\n\r\n" },
+                "OfficeTranslate 2.3.13.0\r\n• 自动检测模式在本地判断段落的源语言，向模型发送明确的翻译语言对。\r\n\r\nOfficeTranslate 2.3.12.0\r\n• 跳过纯数字、符号或空白段落。模型重复返回翻译指令时保留原文并标记待检查。\r\n\r\n",
+                "OfficeTranslate 2.3.13.0\r\n• 自動偵測模式在本機判斷段落的來源語言，向模型傳送明確的翻譯語言對。\r\n\r\nOfficeTranslate 2.3.12.0\r\n• 跳過純數字、符號或空白段落。模型重複返回翻譯指令時保留原文並標記待檢查。\r\n\r\n",
+                "OfficeTranslate 2.3.13.0\r\n• 자동 감지 모드에서는 단락의 원문 언어를 로컬에서 판별하고 모델에 원문 언어와 번역 언어를 명시합니다.\r\n\r\nOfficeTranslate 2.3.12.0\r\n• 숫자, 기호 또는 공백으로만 된 단락을 건너뜁니다. 모델이 번역 지시문을 반복하면 원문을 유지하고 검토 대상으로 표시합니다.\r\n\r\n",
+                "OfficeTranslate 2.3.13.0\r\n• 自動検出モードでは段落の原文言語をローカルで判定し、モデルに原文言語と翻訳先の言語を明示します。\r\n\r\nOfficeTranslate 2.3.12.0\r\n• 数字、記号、空白だけの段落をスキップします。モデルが翻訳指示を繰り返した場合は原文を保持し、要確認と表示します。\r\n\r\n",
+                "OfficeTranslate 2.3.13.0\r\n• Auto detect identifies each paragraph’s source language locally and specifies both languages in the translation request.\r\n\r\nOfficeTranslate 2.3.12.0\r\n• Skip paragraphs containing only numbers, symbols or whitespace. If the model repeats translation instructions, keep the original and flag it for review.\r\n\r\n" },
             ["SecurityChangelog"] = new[] {
                 "OfficeTranslate 2.3.9.0\r\n• Excel 翻译按字面文本写回，防止公式注入。\r\n• Chat 与图片响应增加大小上限，图片区域最多保留 512 条，超出标记待检查。\r\n• 公网 HTTP 发送 API Key 前保存设置需确认；图片写回逐条检查取消。\r\n\r\n",
                 "OfficeTranslate 2.3.9.0\r\n• Excel 翻譯以字面文字寫回，防止公式注入。\r\n• Chat 與圖片回應增加大小上限，圖片區域最多保留 512 條，超出標記待檢查。\r\n• 公網 HTTP 傳送 API Key 前儲存設定需確認；圖片寫回逐條檢查取消。\r\n\r\n",
