@@ -316,8 +316,11 @@ namespace OfficeTranslate.Tests
                 await HostWritebackTests.Exercise(bilingual, async (client, settings, source, first, last, body, write) =>
                 {
                     var range = new TextRange(source) { Ui = ui };
-                    var red = RunFont(first, 18f, -1, 0, 0, "Arial");
-                    var blue = RunFont(last, 12f, 0, 0, 0, "Calibri");
+                    var reverse = first == 16711680;
+                    var red = RunFont(first, reverse ? 12f : 18f, reverse ? 0 : -1, reverse ? -1 : 0, reverse ? 0 : 1,
+                        reverse ? "Calibri" : "Arial");
+                    var blue = RunFont(last, reverse ? 18f : 12f, reverse ? -1 : 0, reverse ? 0 : -1, reverse ? 1 : 0,
+                        reverse ? "Arial" : "Calibri");
                     range.Runs.Add((5, red));
                     range.Runs.Add((source.Length, blue));
                     var target = await ui.InvokeAsync(() => Read(CreateService(shape ? new TextRange("") : range,
@@ -336,8 +339,9 @@ namespace OfficeTranslate.Tests
                     if (write)
                     {
                         var offset = prefix.Length;
-                        spans.Add((offset, offset + 3, blue));
-                        spans.Add((offset + 3, offset + 8, red));
+                        var anchor = body == "A AA-17" ? 2 : 3;
+                        spans.Add((offset, offset + anchor, blue));
+                        spans.Add((offset + anchor, offset + anchor + 5, red));
                         if (body.Length > 8) spans.Add((offset + 8, offset + body.Length, blue));
                     }
                     Assert.AreEqual(spans.Count, range.Applied.Count);

@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -38,44 +37,53 @@ namespace OfficeTranslate.Core
                 context.TranslateTextAsync(Text, token)).ConfigureAwait(false);
             if (result.Changed && string.IsNullOrWhiteSpace(result.Text))
                 return TranslationResult.Unchanged(Text);
+            if (result.Changed && result.Paragraphs.Count == 1 && result.Paragraphs[0].Source != Text)
+            {
+                // Injected translators supply only text. Bind any unambiguous
+                // literal positions through the same allocator as model replies.
+                var plan = new ParagraphPlan(Text, "", new TextGlossary(""));
+                var allocation = TranslationClient.ParagraphSeparators.IsMatch(Text) || TranslationClient.ParagraphSeparators.IsMatch(result.Text)
+                    ? null : Allocation.Match(plan, result.Text, 0, false);
+                result = new TranslationResult(new[] { plan.State(result.Paragraphs[0].Kind, result.Text, allocation?.Anchors) },
+                    result.FromCache);
+            }
             if (result.Changed && _runs.Count > 0)
             {
-                result.Ranges = SplitRuns(result, context, false);
-                if (result.ChangedParagraphs != null && result.ChangedParagraphs.Any(changed => !changed))
-                    result.BilingualRanges = SplitRuns(result, context, true);
+                result.Ranges = SplitRuns(result, false);
+                if (result.Paragraphs.Any(p => !p.Writable))
+                    result.BilingualRanges = SplitRuns(result, true);
             }
             return result;
         }
 
         private (int Start, int Length, int Run)[] SplitRuns(TranslationResult result,
-            TranslationClient.ContextTranslator? context, bool bilingual)
+            bool bilingual)
         {
-            var source = TranslationClient.ParagraphSeparators.Split(Text);
-            var target = TranslationClient.ParagraphSeparators.Split(result.Text);
-            if (source.Length != target.Length)
-            {
-                source = new[] { Text };
-                target = new[] { result.Text };
-            }
-            var projection = bilingual ? new HashSet<int>(result.BilingualParts()) : null;
             var ranges = new List<(int Start, int Length, int Run)>();
             var sourceStart = 0;
             var targetStart = 0;
-            for (var i = 0; i < source.Length; i++)
+            var selected = bilingual ? new HashSet<int>(result.BilingualParts()) : null;
+            for (var i = 0; i < result.Paragraphs.Count; i++)
             {
-                if (projection == null || projection.Contains(i))
+                var state = result.Paragraphs[i];
+                if (i > 0 && (selected == null || selected.Contains(2 * i - 1)))
                 {
-                    var terms = context == null ? result.Glossary?.MatchTerms(source[i]) : context.MatchTerms(source[i]);
-                    MapParagraph(source[i], target[i], sourceStart, targetStart, terms, ranges);
-                    targetStart += target[i].Length;
+                    MapParagraph(state.Separator, state.Separator, sourceStart, targetStart, Array.Empty<Anchor>(), ranges);
+                    targetStart += state.Separator.Length;
                 }
-                sourceStart += source[i].Length;
+                sourceStart += state.Separator.Length;
+                if (selected == null || selected.Contains(2 * i))
+                {
+                    MapParagraph(state.Source, state.Text, sourceStart, targetStart, state.Anchors, ranges);
+                    targetStart += state.Text.Length;
+                }
+                sourceStart += state.Source.Length;
             }
             return ranges.ToArray();
         }
 
         private void MapParagraph(string source, string target, int sourceStart, int targetStart,
-            Dictionary<int, (int Length, string Target)>? terms, List<(int Start, int Length, int Run)> ranges)
+            IReadOnlyList<Anchor> anchors, List<(int Start, int Length, int Run)> ranges)
         {
             var from = StringInfo.ParseCombiningCharacters(source);
             var to = StringInfo.ParseCombiningCharacters(target);
@@ -102,22 +110,12 @@ namespace OfficeTranslate.Core
                     }
                 }
 
-                var anchors = new List<(int Start, int Length, string Value)>();
-                if (terms != null)
-                    anchors.AddRange(terms.Select(t => (t.Key, t.Value.Length, t.Value.Target)));
-                foreach (Match literal in TranslationClient.Literals.Matches(source))
-                    anchors.Add((literal.Index, literal.Length, literal.Value));
-
-                foreach (var anchor in anchors.OrderByDescending(a => a.Length + a.Value.Length))
+                foreach (var anchor in anchors)
                 {
-                    var name = source.Substring(anchor.Start, anchor.Length);
-                    var found = Regex.Matches(target, TextGlossary.Pattern(anchor.Value));
-                    if (found.Count != 1 || Regex.Matches(source, TextGlossary.Pattern(name),
-                        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Count != 1) continue;
                     var left = Enumerable.Range(0, from.Length).Where(i =>
                         from[i] >= anchor.Start && from[i] < anchor.Start + anchor.Length).ToArray();
                     var right = Enumerable.Range(0, to.Length).Where(i =>
-                        to[i] >= found[0].Index && to[i] < found[0].Index + found[0].Length).ToArray();
+                        to[i] >= anchor.TargetStart && to[i] < anchor.TargetStart + anchor.TargetLength).ToArray();
                     if (left.Any(i => used[i]) || right.Any(i => mapped[i] >= 0)) continue;
                     Project(left, right);
                     foreach (var i in left) used[i] = true;
@@ -152,15 +150,13 @@ namespace OfficeTranslate.Core
 
         internal static TranslationResult Combine(string text, List<TranslationResult> results)
         {
-            var changed = results.Any(r => r.Changed);
-            var review = results.Any(r => r.NeedsReview);
-            return new TranslationResult(text, changed,
-                changed && !review && results.Where(r => r.Changed).All(r => r.FromCache),
-                results.All(r => r.SkippedNoSource), review,
-                results.Sum(r => r.FallbackTranslatedParagraphs),
-                results.Sum(r => r.FallbackReviewParagraphs),
-                results.Sum(r => r.PromptEchoReviews),
-                changed && results.Any(r => r.Partial || !r.Changed && r.NeedsReview));
+            var parts = TranslationClient.ParagraphSeparators.Split(text);
+            var states = results.SelectMany(r => r.Paragraphs).Select((p, i) =>
+                new ParagraphState(i, i == 0 ? "" : parts[2 * i - 1], p.Source, p.Text, p.Kind,
+                    p.Anchors.ToArray(), p.Echoes, p.Fallback)).ToArray();
+            var result = new TranslationResult(states, results.All(r => r.FromCache));
+            if (result.Text != text) throw new InvalidOperationException("Inconsistent translation paragraph boundaries.");
+            return result;
         }
 
         public void Apply(TranslationResult result, int length, int offset = 0, bool restoreSource = true)

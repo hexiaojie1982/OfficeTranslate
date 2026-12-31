@@ -11,94 +11,53 @@ namespace OfficeTranslate.Core
         public ProtectedContentException(string message) : base(message) { }
     }
 
-    internal sealed class ProtectedTranslationPart
-    {
-        public ProtectedTranslationPart(string text, bool shouldTranslate)
-        {
-            Text = text;
-            ShouldTranslate = shouldTranslate;
-        }
-
-        public string Text { get; }
-        public bool ShouldTranslate { get; }
-    }
-
     public sealed class ProtectedTranslationText
     {
-        private readonly string _originalText;
-        private readonly IReadOnlyList<KeyValuePair<string, string>> _segments;
-        internal ProtectedTranslationText(string originalText, string text, IReadOnlyList<KeyValuePair<string, string>> segments,
-            Dictionary<int, (int Length, string Target)>? terms = null)
-        {
-            Terms = terms;
-            _originalText = originalText;
-            Text = text;
-            _segments = segments;
-        }
-
-        public string OriginalText => _originalText;
+        private readonly List<KeyValuePair<string, string>> _segments = new List<KeyValuePair<string, string>>();
+        private readonly List<int> _owners = new List<int>();
+        private readonly Dictionary<string, TextSpan> _sources = new Dictionary<string, TextSpan>();
+        internal ParagraphPlan[] Plans { get; }
+        public string OriginalText { get; }
         public string Text { get; }
-        internal IReadOnlyList<KeyValuePair<string, string>> Segments => _segments;
         public bool HasProtectedSegments => _segments.Count > 0;
-        internal Dictionary<int, (int Length, string Target)>? Terms { get; }
-        internal IEnumerable<(string Source, string Target)> Pairs =>
-            Terms?.Select(t => (OriginalText.Substring(t.Key, t.Value.Length), t.Value.Target)) ??
-            Enumerable.Empty<(string, string)>();
         public bool IsFullyProtected => _segments.Count == 1 && Text == _segments[0].Key;
+        internal IEnumerable<(string Source, string Target)> Pairs => Plans.SelectMany(p => p.Required)
+            .Where(s => s.Kind == SpanKind.Term).Select(s => (s.Value, s.Target));
+
+        internal ProtectedTranslationText(ParagraphPlan[] plans, bool whole = false)
+        {
+            Plans = plans;
+            OriginalText = string.Concat(plans.Select((p, i) => (i == 0 ? "" : p.Separator) + p.Text));
+            var output = new StringBuilder();
+            void Emit(string value, int owner, TextSpan? source = null)
+            {
+                var marker = SourceLanguageProtector.CreateUniqueToken(OriginalText, _segments, _segments.Count + 1);
+                _segments.Add(new KeyValuePair<string, string>(marker, value));
+                _owners.Add(owner);
+                if (source != null) _sources.Add(marker, source);
+                output.Append(marker);
+            }
+            if (whole) Emit(OriginalText, 0);
+            else for (var i = 0; i < plans.Length; i++)
+            {
+                if (i > 0) Emit(plans[i].Separator, -1);
+                foreach (var span in plans[i].Spans)
+                    if (span.Protect) Emit(span.Value, i, span);
+                    else output.Append(span.Value);
+            }
+            Text = output.ToString();
+        }
 
         internal bool PreservesProtectedSegmentsInOrder(string candidate)
         {
-            if (candidate == null) return false;
-            var source = TranslationClient.ParagraphSeparators.Split(OriginalText);
-            var output = TranslationClient.ParagraphSeparators.Split(candidate);
-            if (source.Length != output.Length) return false;
-            var paragraph = 0;
-            var literals = new List<(int Paragraph, string Value)>();
-            foreach (var segment in _segments)
+            var parts = TranslationClient.ParagraphSeparators.Split(candidate);
+            if (parts.Length != Plans.Length * 2 - 1) return false;
+            for (var i = 0; i < Plans.Length; i++)
             {
-                if (TranslationClient.ParagraphSeparators.IsMatch(segment.Value))
-                {
-                    if (paragraph + 1 >= output.Length || output[paragraph + 1] != segment.Value) return false;
-                    paragraph += 2;
-                }
-                else literals.Add((paragraph, segment.Value));
-            }
-            var used = output.Select(p => new bool[p.Length]).ToArray();
-            foreach (var group in literals.GroupBy(p => p.Value).OrderByDescending(g => g.Key.Length))
-            {
-                var pattern = TextGlossary.Pattern(group.Key);
-                for (var i = 0; i < output.Length; i += 2)
-                {
-                    var count = 0;
-                    foreach (Match match in Regex.Matches(output[i], pattern))
-                    {
-                        if (used[i].Skip(match.Index).Take(match.Length).Any(taken => taken)) continue;
-                        for (var j = match.Index; j < match.Index + match.Length; j++) used[i][j] = true;
-                        count++;
-                    }
-                    if (count != group.Count(p => p.Paragraph == i)) return false;
-                }
+                if (i > 0 && parts[2 * i - 1] != Plans[i].Separator) return false;
+                if (Allocation.Match(Plans[i], parts[2 * i], 0, false) == null) return false;
             }
             return true;
-        }
-
-        internal IReadOnlyList<ProtectedTranslationPart> GetParts()
-        {
-            var parts = new List<ProtectedTranslationPart>();
-            var position = 0;
-            foreach (var segment in _segments)
-            {
-                var tokenPosition = Text.IndexOf(segment.Key, position, StringComparison.Ordinal);
-                if (tokenPosition < 0)
-                    throw new ProtectedContentException("无法重建受保护的混合语言文本。");
-                if (tokenPosition > position)
-                    parts.Add(new ProtectedTranslationPart(Text.Substring(position, tokenPosition - position), true));
-                parts.Add(new ProtectedTranslationPart(segment.Value, false));
-                position = tokenPosition + segment.Key.Length;
-            }
-            if (position < Text.Length)
-                parts.Add(new ProtectedTranslationPart(Text.Substring(position), true));
-            return parts;
         }
 
         public string Restore(string translatedText)
@@ -113,52 +72,70 @@ namespace OfficeTranslate.Core
 
         internal string RestoreProtectedText(string translatedText, bool separateLatinWordBoundaries)
         {
-            var restored = translatedText ?? string.Empty;
-            foreach (var segment in _segments)
-                restored = NormalizeTokenVariant(restored, segment.Key);
-
-            EnsureNoUnknownTokenFragments(restored);
-
-            // A literal may move within its paragraph, but not across a layout marker.
-            var paragraph = 0;
-            foreach (var segment in _segments)
-            {
-                var index = restored.IndexOf(segment.Key, StringComparison.Ordinal);
-                if (index < 0) throw new ProtectedContentException("翻译模型丢失了保护标记。");
-                var actual = _segments.Count(s => TranslationClient.ParagraphSeparators.IsMatch(s.Value) &&
-                    restored.IndexOf(s.Key, StringComparison.Ordinal) < index);
-                if (paragraph != actual) throw new ProtectedContentException("翻译模型移动了段落标记。");
-                if (TranslationClient.ParagraphSeparators.IsMatch(segment.Value)) paragraph++;
-            }
-
-            foreach (var segment in _segments)
-            {
-                var index = restored.IndexOf(segment.Key, StringComparison.Ordinal);
-                if (index < 0 || restored.IndexOf(segment.Key, index + segment.Key.Length, StringComparison.Ordinal) >= 0)
-                    throw new ProtectedContentException("翻译模型未正确保留保护标记。");
-                restored = ReplaceToken(restored, segment.Key, segment.Value, separateLatinWordBoundaries);
-            }
-            return restored;
+            var aligned = Align(translatedText ?? "", true);
+            if (aligned == null) throw new ProtectedContentException("翻译模型移动了段落标记。");
+            return string.Concat(aligned.Select((value, i) => (i == 0 ? "" : Plans[i].Separator) +
+                RestorePart(value, i, separateLatinWordBoundaries, out _)));
         }
 
-        private static string ReplaceToken(string text, string token, string value, bool separateLatinWordBoundaries)
+        internal string[]? Align(string raw, bool retry)
         {
-            var position = 0;
-            while ((position = text.IndexOf(token, position, StringComparison.Ordinal)) >= 0)
+            if (retry)
             {
-                var replacement = value;
-                if (separateLatinWordBoundaries && replacement.Length > 0)
+                var previous = -1;
+                for (var i = 0; i < _segments.Count; i++)
                 {
-                    if (position > 0 && NeedsBoundarySpace(text[position - 1], replacement[0]))
-                        replacement = " " + replacement;
-                    var afterToken = position + token.Length;
-                    if (afterToken < text.Length && NeedsBoundarySpace(replacement[replacement.Length - 1], text[afterToken]))
-                        replacement += " ";
+                    if (_owners[i] != -1) continue;
+                    var segment = _segments[i];
+                    raw = NormalizeTokenVariant(raw, segment.Key);
+                    var position = raw.IndexOf(segment.Key, StringComparison.Ordinal);
+                    if (position <= previous || raw.IndexOf(segment.Key, position + segment.Key.Length, StringComparison.Ordinal) >= 0)
+                        return null;
+                    previous = position;
+                    raw = raw.Remove(position, segment.Key.Length).Insert(position, segment.Value);
                 }
-                text = text.Remove(position, token.Length).Insert(position, replacement);
-                position += replacement.Length;
             }
-            return text;
+            var parts = TranslationClient.ParagraphSeparators.Split(raw);
+            if (parts.Length != Plans.Length * 2 - 1) return null;
+            for (var i = 1; i < Plans.Length; i++)
+                if (parts[2 * i - 1] != Plans[i].Separator) return null;
+            return parts.Where((_, i) => i % 2 == 0).ToArray();
+        }
+
+        internal string RestorePart(string raw, int owner, bool separateLatinWordBoundaries, out List<Anchor> fixedSpans)
+        {
+            var restored = raw;
+            var segments = _segments.Where((_, i) => _owners[i] == owner).ToArray();
+            foreach (var segment in segments)
+                restored = NormalizeTokenVariant(restored, segment.Key);
+            EnsureNoUnknownTokenFragments(restored, owner, segments);
+            var ordered = segments.Select(s => (Segment: s, Index: restored.IndexOf(s.Key, StringComparison.Ordinal)))
+                .OrderBy(x => x.Index);
+            var output = new StringBuilder();
+            var position = 0;
+            fixedSpans = new List<Anchor>();
+            foreach (var item in ordered)
+            {
+                var token = item.Segment.Key;
+                var value = item.Segment.Value;
+                if (item.Index < position || restored.IndexOf(token, item.Index + token.Length, StringComparison.Ordinal) >= 0)
+                    throw new ProtectedContentException("翻译模型未正确保留保护标记。");
+                output.Append(restored, position, item.Index - position);
+                position = item.Index + token.Length;
+                if (separateLatinWordBoundaries && output.Length > 0 && NeedsBoundarySpace(output[output.Length - 1], value[0]))
+                    output.Append(' ');
+                if (_sources.TryGetValue(token, out var source))
+                    fixedSpans.Add(new Anchor(source.Start, value.Length, output.Length, value.Length));
+                output.Append(value);
+                if (separateLatinWordBoundaries && position < restored.Length && NeedsBoundarySpace(value[value.Length - 1], restored[position]))
+                    output.Append(' ');
+            }
+            output.Append(restored, position, restored.Length - position);
+            var result = output.ToString();
+            foreach (var span in fixedSpans)
+                if (!ParagraphPlan.Whole(result, span.TargetStart, span.TargetLength))
+                    throw new ProtectedContentException("翻译模型将保护标记合并到其他标识符中。");
+            return result;
         }
 
         internal static bool NeedsBoundarySpace(char left, char right)
@@ -194,17 +171,17 @@ namespace OfficeTranslate.Core
             return result.ToString();
         }
 
-        private void EnsureNoUnknownTokenFragments(string text)
+        private void EnsureNoUnknownTokenFragments(string text, int owner, KeyValuePair<string, string>[] segments)
         {
             if (_segments.Count == 0 && !text.Contains("KEEP")) return;
 
             var withoutKnownTokens = text;
-            foreach (Match literal in Regex.Matches(OriginalText, @"⟦OT_KEEP_\d+⟧"))
+            foreach (Match literal in Regex.Matches(Plans[owner].Text, @"⟦OT_KEEP_\d+⟧"))
             {
                 var position = withoutKnownTokens.IndexOf(literal.Value, StringComparison.Ordinal);
                 if (position >= 0) withoutKnownTokens = withoutKnownTokens.Remove(position, literal.Length);
             }
-            foreach (var segment in _segments)
+            foreach (var segment in segments)
                 withoutKnownTokens = withoutKnownTokens.Replace(segment.Key, string.Empty);
 
             var separator = @"[\s_\-:：.．＿－\u200B-\u200D\uFEFF]*";
@@ -221,108 +198,8 @@ namespace OfficeTranslate.Core
     public static class SourceLanguageProtector
     {
         public static ProtectedTranslationText Protect(string text, string sourceLanguage) =>
-            Protect(text, sourceLanguage, null);
-
-        internal static ProtectedTranslationText Protect(string text, string sourceLanguage,
-            Dictionary<int, (int Length, string Target)>? glossary)
-        {
-            if (string.IsNullOrEmpty(text))
-                return new ProtectedTranslationText(text ?? string.Empty, text ?? string.Empty, new KeyValuePair<string, string>[0]);
-
-            var automatic = IsAutomatic(sourceLanguage);
-            if (!automatic && !ContainsSourceLetter(text, sourceLanguage))
-            {
-                var wholeToken = CreateUniqueToken(text, new KeyValuePair<string, string>[0], 1);
-                return new ProtectedTranslationText(text, wholeToken,
-                    new[] { new KeyValuePair<string, string>(wholeToken, text) });
-            }
-
-            var output = new StringBuilder(text.Length);
-            var protectedSegments = new List<KeyValuePair<string, string>>();
-            var position = 0;
-            while (position < text.Length)
-            {
-                if (glossary != null && glossary.TryGetValue(position, out var term))
-                {
-                    output.Append(text, position, term.Length);
-                    position += term.Length;
-                    continue;
-                }
-                if (TryReadLayoutSeparator(text, position, out var separator))
-                {
-                    var layoutToken = CreateUniqueToken(text, protectedSegments, protectedSegments.Count + 1);
-                    protectedSegments.Add(new KeyValuePair<string, string>(layoutToken, separator));
-                    output.Append(layoutToken);
-                    position += separator.Length;
-                    continue;
-                }
-
-                if (text[position] == '⟦')
-                {
-                    var literal = Regex.Match(text.Substring(position), @"^⟦OT_KEEP_\d+⟧");
-                    if (literal.Success)
-                    {
-                        output.Append(literal.Value);
-                        position += literal.Length;
-                        continue;
-                    }
-                }
-                if (automatic || IsSourceLetter(text[position], sourceLanguage))
-                {
-                    output.Append(text[position]);
-                    position++;
-                    continue;
-                }
-
-                if (!char.IsLetterOrDigit(text[position]))
-                {
-                    output.Append(text[position]);
-                    position++;
-                    continue;
-                }
-
-                var start = position;
-                var containsForeignLetter = false;
-                while (position < text.Length && IsForeignTokenCharacter(text, position, sourceLanguage))
-                {
-                    if (glossary != null && glossary.ContainsKey(position)) break;
-                    if (char.IsLetter(text[position]) && !IsSourceLetter(text[position], sourceLanguage))
-                        containsForeignLetter = true;
-                    position++;
-                }
-                var segment = text.Substring(start, position - start);
-                if (!containsForeignLetter)
-                {
-                    output.Append(segment);
-                    continue;
-                }
-
-                var token = CreateUniqueToken(text, protectedSegments, protectedSegments.Count + 1);
-                protectedSegments.Add(new KeyValuePair<string, string>(token, segment));
-                output.Append(token);
-            }
-
-            return new ProtectedTranslationText(text, output.ToString(), protectedSegments, glossary);
-        }
-
-        private static bool TryReadLayoutSeparator(string text, int position, out string separator)
-        {
-            separator = string.Empty;
-            if (position < 0 || position >= text.Length) return false;
-            var character = text[position];
-            if (character == '\r')
-            {
-                separator = position + 1 < text.Length && text[position + 1] == '\n' ? "\r\n" : "\r";
-                return true;
-            }
-            if (character == '\n' || character == '\v' || character == '\f' ||
-                character == '\u2028' || character == '\u2029')
-            {
-                separator = character.ToString();
-                return true;
-            }
-            return false;
-        }
+            new ProtectedTranslationText(ParagraphPlan.Analyze(text ?? "", sourceLanguage, new TextGlossary("")),
+                !string.IsNullOrEmpty(text) && !IsAutomatic(sourceLanguage) && !ContainsSourceLetter(text!, sourceLanguage));
 
         internal static string? DetectSourceLanguage(string text)
         {
@@ -361,7 +238,7 @@ namespace OfficeTranslate.Core
             return string.IsNullOrWhiteSpace(sourceLanguage) || sourceLanguage == "自动检测";
         }
 
-        private static string CreateUniqueToken(string originalText, IReadOnlyList<KeyValuePair<string, string>> existing, int sequence)
+        internal static string CreateUniqueToken(string originalText, IReadOnlyList<KeyValuePair<string, string>> existing, int sequence)
         {
             var token = "⟦OT_KEEP_" + sequence.ToString("D4") + "⟧";
             while (originalText.IndexOf(token, StringComparison.Ordinal) >= 0 || ContainsToken(existing, token))
@@ -386,18 +263,7 @@ namespace OfficeTranslate.Core
             return false;
         }
 
-        private static bool IsForeignTokenCharacter(string text, int position, string sourceLanguage)
-        {
-            var character = text[position];
-            if (IsSourceLetter(character, sourceLanguage) || char.IsWhiteSpace(character)) return false;
-            if (char.IsLetterOrDigit(character) || IsCombiningMark(character)) return true;
-            if (!IsWordConnector(character) || position + 1 >= text.Length) return false;
-            var next = text[position + 1];
-            return !IsSourceLetter(next, sourceLanguage) &&
-                (char.IsLetterOrDigit(next) || IsCombiningMark(next));
-        }
-
-        private static bool IsWordConnector(char character)
+        internal static bool IsWordConnector(char character)
         {
             switch (character)
             {
@@ -409,7 +275,7 @@ namespace OfficeTranslate.Core
             }
         }
 
-        private static bool IsCombiningMark(char character)
+        internal static bool IsCombiningMark(char character)
         {
             var category = char.GetUnicodeCategory(character);
             return category == System.Globalization.UnicodeCategory.NonSpacingMark ||
@@ -454,7 +320,7 @@ namespace OfficeTranslate.Core
             return count;
         }
 
-        private static bool IsSourceLetter(char character, string sourceLanguage)
+        internal static bool IsSourceLetter(char character, string sourceLanguage)
         {
             if (!char.IsLetter(character)) return false;
             switch (sourceLanguage)

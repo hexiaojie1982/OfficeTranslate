@@ -60,6 +60,13 @@ namespace OfficeTranslate.Tests
                 _prefix = "Microsoft.Office.Interop." + host + ".";
             }
 
+            public object OfficeEnum(string name, int value)
+            {
+                var font = TypeOf("Shape").GetProperty("TextFrame2")!.PropertyType.GetProperty("TextRange")!
+                    .PropertyType.GetProperty("Font")!.PropertyType;
+                return Enum.ToObject(font.GetProperty(name)!.PropertyType, value);
+            }
+
             private Type TypeOf(string name) => _interop.GetType(_prefix + name, true)!;
             private object Proxy(Type type, Func<IMethodCallMessage, object?> call) =>
                 new OfficeProxy(type, _ui, call).GetTransparentProxy();
@@ -91,11 +98,22 @@ namespace OfficeTranslate.Tests
                     if (f.MethodName == "get_Fill")
                         return Child(f, fill => Child(fill, Paint));
                     if (f.MethodName == "get_Color" || f.MethodName == "set_Color") return Paint(f);
-                    if (f.MethodName.StartsWith("set_", StringComparison.Ordinal)) return null;
-                    if (f.MethodName == "get_Name") return "Arial";
-                    if (f.MethodName == "get_Size") return excel ? (object)12d : 12f;
-                    if (excel) return false;
-                    return Enum.ToObject(ReturnType(f), 0);
+                    if (f.MethodName.StartsWith("set_", StringComparison.Ordinal))
+                    {
+                        buffer.Properties.Add((start, start + length, f.MethodName.Substring(4), f.Args[0]));
+                        return null;
+                    }
+                    var first = (start < 5) != buffer.ReverseFonts;
+                    if (f.MethodName == "get_Name") return first ? "Arial" : "Calibri";
+                    if (f.MethodName == "get_Size") return excel ? (object)(first ? 12d : 18d) : first ? 12f : 18f;
+                    if (excel)
+                    {
+                        if (f.MethodName == "get_Underline") return first ? 2 : -4142;
+                        return f.MethodName == "get_Italic" ? !first : first;
+                    }
+                    var value = f.MethodName == "get_UnderlineStyle" ? (first ? 1 : 0) :
+                        (f.MethodName == "get_Italic" ? !first : first) ? -1 : 0;
+                    return Enum.ToObject(ReturnType(f), value);
                 });
             }
 
@@ -232,7 +250,10 @@ namespace OfficeTranslate.Tests
             public string Text;
             public readonly int First;
             public readonly int Last;
+            public bool ReverseFonts => First == 16711680;
             public int Writes;
+            public readonly List<(int Start, int End, string Name, object Value)> Properties =
+                new List<(int, int, string, object)>();
             public readonly List<(int, int, int)> Applied = new List<(int, int, int)>();
             public Buffer(string text, int first = 255, int last = 16711680)
             {
@@ -258,7 +279,8 @@ namespace OfficeTranslate.Tests
             var handler = new PromptEchoTests.Handler();
             handler.Reply = _ => handler.Inputs.Last() == Source ? Output :
                 handler.Inputs.Last() == Source + "\rStart" ? Output + "\rStart" :
-                handler.Inputs.Last() == "W/Bond" ? "W/Bond（金线键合）" : Echo;
+                handler.Inputs.Last() == "W/Bond" ? "W/Bond（金线键合）" :
+                handler.Inputs.Last() == "AA-17 waiting." ? "A AA-17" : Echo;
             var settings = PromptEchoTests.Settings();
             settings.BilingualMode = bilingual;
             using (var client = new TranslationClient(handler))
@@ -283,7 +305,11 @@ namespace OfficeTranslate.Tests
                     Assert.AreEqual(0, same.Translated);
                     Assert.AreEqual(0, same.NeedsReview);
                 }
-                CollectionAssert.AreEqual(new[] { Source, "First line", "First line", Source + "\rStart", "Start", "W/Bond" }, handler.Inputs);
+                var soft = await run(client, settings, "AA-17 waiting.", 255, 0, "A AA-17", true);
+                Assert.AreEqual(1, soft.TextTranslatedNeedsReview);
+                Assert.AreEqual(0, soft.TextPartiallyTranslated);
+                CollectionAssert.AreEqual(new[] { Source, "First line", "First line", Source + "\rStart", "Start", "W/Bond",
+                    "AA-17 waiting." }, handler.Inputs);
             }
         }
 
@@ -334,11 +360,35 @@ namespace OfficeTranslate.Tests
                             expected.Add((5, source.Length, last));
                         }
                         var offset = prefix.Length;
-                        expected.Add((offset, offset + 3, last));
-                        expected.Add((offset + 3, offset + 8, first));
+                        var anchor = body == "A AA-17" ? 2 : 3;
+                        expected.Add((offset, offset + anchor, last));
+                        expected.Add((offset + anchor, offset + anchor + 5, first));
                         if (body.Length > 8) expected.Add((offset + 8, offset + body.Length, last));
                     }
                     CollectionAssert.AreEqual(expected, buffer.Applied);
+                    var cell = kind == "cell";
+                    var properties = new List<(int, int, string, object)>();
+                    foreach (var (start, end, color) in expected)
+                    {
+                        var primary = (color == first) != buffer.ReverseFonts;
+                        void Expect(string name, object value) => properties.Add((start, end, name, value));
+                        Expect("Name", primary ? "Arial" : "Calibri");
+                        Expect("Size", cell ? (object)(primary ? 12d : 18d) : primary ? 12f : 18f);
+                        if (cell)
+                        {
+                            Expect("Bold", primary);
+                            Expect("Italic", !primary);
+                            Expect("Underline", primary ? 2 : -4142);
+                            Expect("Strikethrough", primary);
+                        }
+                        else
+                        {
+                            Expect("Bold", office.OfficeEnum("Bold", primary ? -1 : 0));
+                            Expect("Italic", office.OfficeEnum("Italic", primary ? 0 : -1));
+                            Expect("UnderlineStyle", office.OfficeEnum("UnderlineStyle", primary ? 1 : 0));
+                        }
+                    }
+                    CollectionAssert.AreEqual(properties, buffer.Properties);
                     return summary;
                 });
             }
@@ -381,6 +431,42 @@ namespace OfficeTranslate.Tests
                 Assert.AreEqual("首项", a.Text);
                 Assert.AreEqual("末项", b.Text);
                 Assert.AreEqual((1, 1, 0), (a.Writes, b.Writes, skipped.Writes));
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("\u2028")]
+        [DataRow("\u2029")]
+        [DataRow("\v")]
+        [DataRow("\f")]
+        public async Task ExcelBatchContinuesAfterLocalTerm_18_10(string separator)
+        {
+            var handler = new PromptEchoTests.Handler { Reply = _ => "开始" };
+            using (var pump = OfficeUiDispatcherTests.StartPumpingSta())
+            using (var client = new TranslationClient(handler))
+            {
+                var settings = PromptEchoTests.Settings();
+                settings.MaxParallelCells = 1;
+                settings.Glossary = "TEST=首" + separator + "次";
+                var first = new Buffer("TEST");
+                var last = new Buffer("Start");
+                var office = new Host("Excel", pump.Dispatcher);
+                var targets = await pump.Dispatcher.InvokeAsync(() =>
+                    office.Grid(new[,] { { first, last } }, new bool[1, 2], false));
+                var summary = new TranslationTaskSummary(2);
+                var calls = new List<string>();
+                await ExcelTextTranslation.RunAsync(targets, settings, summary, (text, token) =>
+                {
+                    calls.Add(text);
+                    return client.TranslateDetailedAsync(text, settings, token);
+                }, CancellationToken.None, _ => { }, pump.Dispatcher);
+                CollectionAssert.AreEqual(new[] { "TEST", "Start" }, calls);
+                CollectionAssert.AreEqual(new[] { "Start" }, handler.Inputs);
+                Assert.AreEqual("首", first.Text);
+                Assert.AreEqual("开始", last.Text);
+                Assert.AreEqual((1, 1), (first.Writes, last.Writes));
+                Assert.AreEqual(2, summary.Translated);
+                Assert.AreEqual(0, summary.NeedsReview);
             }
         }
     }

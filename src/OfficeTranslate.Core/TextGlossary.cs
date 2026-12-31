@@ -8,12 +8,12 @@ namespace OfficeTranslate.Core
     internal sealed class TextGlossary
     {
         private readonly Dictionary<string, string> _targets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly Regex? _terms;
+        internal IEnumerable<string> Sources => _targets.Keys;
         private static readonly Regex Separator = new Regex(@"=>|->|→|[=＝\t:：,，]");
 
         public TextGlossary(string entries)
         {
-            foreach (var line in (entries ?? string.Empty).Split('\r', '\n'))
+            foreach (var line in TranslationClient.ParagraphSeparators.Split(entries ?? string.Empty))
             {
                 var row = line.Trim().TrimStart('\uFEFF').Trim();
                 var separator = Separator.Match(row);
@@ -31,18 +31,6 @@ namespace OfficeTranslate.Core
                 if (source.Length > 0 && target.Length > 0)
                     _targets[source] = target;
             }
-            if (_targets.Count > 0)
-                _terms = new Regex(string.Join("|", _targets.Keys.OrderByDescending(s => s.Length).Select(Pattern)),
-                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        }
-
-        private static bool Word(char c) => char.IsDigit(c) || c == '_' || SourceLanguageProtector.IsLatin(c);
-
-        internal static string Pattern(string term)
-        {
-            const string word = @"[\p{Nd}_A-Za-z\u00C0-\u024F\u1E00-\u1EFF\uFF21-\uFF3A\uFF41-\uFF5A]";
-            return (Word(term[0]) ? "(?<!" + word + ")" : "") + Regex.Escape(term) +
-                (Word(term[term.Length - 1]) ? "(?!" + word + ")" : "");
         }
 
         public string? TargetFor(string source) =>
@@ -50,10 +38,7 @@ namespace OfficeTranslate.Core
 
         public Dictionary<int, (int Length, string Target)>? MatchTerms(string text)
         {
-            if (_terms == null) return null;
-            var matches = new Dictionary<int, (int Length, string Target)>();
-            foreach (Match match in _terms.Matches(text))
-                matches.Add(match.Index, (match.Length, _targets[match.Value]));
+            var matches = new ParagraphPlan(text, "", this).Terms;
             return matches.Count == 0 ? null : matches;
         }
     }

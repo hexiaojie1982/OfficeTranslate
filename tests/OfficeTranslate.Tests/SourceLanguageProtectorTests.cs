@@ -1,3 +1,4 @@
+using System.Linq;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using OfficeTranslate.Core;
 
@@ -120,6 +121,106 @@ namespace OfficeTranslate.Tests
             Assert.IsTrue(SourceLanguageProtector.IsAutomatic(""));
             Assert.IsTrue(SourceLanguageProtector.IsAutomatic(null!));
             Assert.IsFalse(SourceLanguageProtector.IsAutomatic("简体中文"));
+        }
+
+        [DataTestMethod]
+        [DataRow("API")]
+        [DataRow("APIX")]
+        [DataRow("F/Chip")]
+        [DataRow("X/Board")]
+        [DataRow("QX-17-A")]
+        public void WholeTokenMatrix_18_05(string spelling)
+        {
+            var part = SourceLanguageProtector.Protect("用" + spelling + "启动", "简体中文");
+            Assert.IsTrue(part.PreservesProtectedSegmentsInOrder("使用" + spelling + "开发"));
+            Assert.IsTrue(part.PreservesProtectedSegmentsInOrder("Start " + spelling + "."));
+            foreach (var connector in new[] { "-", "/", "_", ".", "" })
+            {
+                foreach (var extended in new[] { "X" + connector + spelling, spelling + connector + "X" })
+                    Assert.IsFalse(part.PreservesProtectedSegmentsInOrder("Start " + extended + "."), extended);
+            }
+            Assert.IsFalse(part.PreservesProtectedSegmentsInOrder(spelling + " " + spelling));
+            Assert.IsFalse(part.PreservesProtectedSegmentsInOrder(spelling.ToLowerInvariant()));
+        }
+
+        [TestMethod]
+        public void SourceOwnershipAndBoundariesAreDisjoint()
+        {
+            var glossary = new TextGlossary("A=部件\nA QX=错误\nQX-17-A=完整\n모듈=Module");
+            var plan = new ParagraphPlan("Translation: A QX-17-A 모듈을 12.5 V F/Chip.", "", glossary);
+            var expected = new[] { "Translation: ", "A", " ", "QX-17-A", " ", "모듈", "을 ", "12.5 V", " ", "F/Chip", "." };
+            var kinds = new[] { SpanKind.Label, SpanKind.Term, SpanKind.Body, SpanKind.Term, SpanKind.Body,
+                SpanKind.Term, SpanKind.Body, SpanKind.Quantity, SpanKind.Body, SpanKind.Technical, SpanKind.Body };
+            Assert.AreEqual(expected.Length, plan.Spans.Length);
+            var position = 0;
+            for (var i = 0; i < expected.Length; i++)
+            {
+                var span = plan.Spans[i];
+                Assert.AreEqual(position, span.Start);
+                Assert.AreEqual(expected[i], span.Value);
+                Assert.AreEqual(kinds[i], span.Kind);
+                position += expected[i].Length;
+                Assert.AreEqual(position, span.End);
+            }
+            Assert.AreEqual(plan.Text.Length, position);
+            var candidate = Allocation.Match(plan, "请检查F/Chip和Module，完整及部件，12.5 V。", 0)!;
+            Assert.AreEqual(5, candidate.Anchors.Length);
+            var occupied = new bool[candidate.Text.Length];
+            foreach (var anchor in candidate.Anchors)
+            {
+                for (var i = anchor.TargetStart; i < anchor.TargetStart + anchor.TargetLength; i++)
+                {
+                    Assert.IsFalse(occupied[i]);
+                    occupied[i] = true;
+                }
+            }
+            Assert.IsNull(Allocation.Match(plan, candidate.Text.Replace("12.5 V", "12.5\tV"), 0));
+            Assert.IsNull(Allocation.Match(plan, candidate.Text.Replace("F/Chip", "F/Chip-X"), 0));
+            Assert.IsNull(Allocation.Match(plan, candidate.Text.Replace("Module", "module"), 0));
+        }
+
+        [DataTestMethod]
+        [DataRow("and/or", false)]
+        [DataRow("X/Board", true)]
+        [DataRow("F/Chip.", true)]
+        [DataRow("W/Bond", true)]
+        [DataRow("F / Chip", false)]
+        [DataRow("모듈/모바일", false)]
+        [DataRow("X/Board-X", false)]
+        [DataRow("API\u0301", false)]
+        public void AutomaticRecognitionIsConservative(string text, bool protect)
+        {
+            Assert.AreEqual(protect, SourceLanguageProtector.Protect(text, "自动检测").HasProtectedSegments);
+            Assert.IsNull(new TextGlossary("API=接口").MatchTerms(text));
+        }
+
+        [TestMethod]
+        public void BudgetPreservesWholeWordsAndTextElements()
+        {
+            var word = "abc" + new string('x', 498);
+            var source = "Translation: " + word + " 😀e\u0301 QX-17-A";
+            var plan = new ParagraphPlan(source, "", new TextGlossary(""));
+            var position = 0;
+            foreach (var slice in plan.Split(500))
+            {
+                Assert.AreEqual(position, slice.Offset);
+                Assert.AreEqual(source.Substring(position, slice.Text.Length), slice.Text);
+                Assert.IsFalse(slice.Text.StartsWith("\u0301"));
+                Assert.IsFalse(char.IsHighSurrogate(slice.Text[slice.Text.Length - 1]));
+                if (slice.Text.Contains("x")) Assert.AreEqual(word, slice.Text);
+                position += slice.Text.Length;
+            }
+            Assert.AreEqual(source.Length, position);
+        }
+
+        [TestMethod]
+        public void RepeatedBodyAndExplicitTermRespectDifferentBoundaries()
+        {
+            var repeated = new string('z', 1201);
+            var prose = new ParagraphPlan(repeated, "", new TextGlossary(""));
+            var term = new ParagraphPlan(repeated, "", new TextGlossary(repeated + "=标签"));
+            CollectionAssert.AreEqual(new[] { 500, 500, 201 }, prose.Split(500).Select(piece => piece.Text.Length).ToArray());
+            Assert.AreEqual(repeated, term.Split(500).Single().Text);
         }
     }
 }

@@ -1,6 +1,6 @@
 # OfficeTranslate 应用说明
 
-当前开发版本 **2.3.18.0**，分支 `fix/security-audit-findings`。
+当前开发版本 **2.3.19.0**，分支 `fix/security-audit-findings`。
 
 ## 分功能参数
 
@@ -14,15 +14,15 @@
 
 三个宿主共用当前用户的 `%LOCALAPPDATA%\OfficeTranslate\settings.json`。旧配置缺少总开关时默认开启，缺少整个参数组时使用表中默认值。已保存的设置优先。点击「保存」才写入，取消放弃本次修改。设置窗口按已保存的语言显示，下次打开时使用新语言。原有默认服务为 Ollama，界面为简体中文。源语言、目标语言和双语模式沿用会话设置。
 
-## 2.3.18 短文本上下文
+## 2.3.19 短文本上下文
 
-普通正文整段翻译，译后映射格式。预算内相邻同语种段落共用上下文。仅同一表头行内连续的同语种短标签合组，每项少于 20 个字符，每组最多 8 项，正文连同分隔符最多 160 个字符。分隔符校验失败时逐项重译。两次校验失败保留整段原文，双语模式不追加失败段。
+普通正文整段翻译，译后映射格式。预算内相邻同语种段落共用上下文。仅同一表头行内连续的同语种短标签合组，每项少于 20 个字符，每组最多 8 项，正文连同分隔符最多 160 个字符。分隔符校验失败时逐项重译。两次校验失败保留整段原文，双语模式不追加失败段。单词只给一个译项，模型列出多个备选或附原词释义时重试。自动检测时保留 F/Chip、W/Bond 等技术缩写的完整拼写。
 
-## 2.3.18 术语表
+## 2.3.19 术语表
 
 三端共用 `settings.json` 的 `Glossary` 字段。每行左侧为原词，右侧为译名。支持半角或全角等号、箭头（`→`、`->`、`=>`）、制表符、冒号和两列逗号分隔文本。可带 `source=target` 或 `原词=译名` 表头。反向翻译需要另写一行。术语跨多个字符格式时，按原格式所占比例分配译文字元。
 
-在「翻译服务设置 → 术语表」中每行填写一组 `原词=译名`。例如，韩译中时可填写 `모바일=Mobile` 和 `모듈=Module`。独立术语在本地替换。模型看到完整原句及命中的词对。匹配忽略大小写，重复定义以最后一条有效记录为准，重叠时优先匹配同一位置的最长原词。右列的等号属于译名。
+在「翻译服务设置 → 术语表」中每行填写一组 `原词=译名`。例如，韩译中时可填写 `모바일=Mobile` 和 `모듈=Module`。独立术语在本地替换。模型看到完整原句及命中的词对。匹配忽略大小写，重复定义以最后一条有效记录为准，重叠时优先匹配同一位置的最长原词。右列的等号属于译名。仅有效词表中命中的词对强制逐字使用右列译名，保留大小写及出现次数。自定义指令按原文发送。
 
 ## 2.3.9 安全修复
 
@@ -36,14 +36,14 @@
 在此分支根目录执行：
 
 ```powershell
-./build.ps1 -Configuration Release -SkipInstaller
-dotnet test tests/OfficeTranslate.Tests/OfficeTranslate.Tests.csproj -c Release --no-build --no-restore --filter 'FullyQualifiedName~PromptEchoTests|FullyQualifiedName~MixedParagraphFallbackTests|FullyQualifiedName~SourceLanguageProtectorTests|FullyQualifiedName~ExcelParallelCellsTests|FullyQualifiedName~WordShapeTextSelectionTests|FullyQualifiedName~PowerPointOcrSelectionTests|FullyQualifiedName~SecurityExcelWritebackTests|FullyQualifiedName~HostWritebackTests' --logger 'trx;LogFileName=focused-2318.trx' --results-directory TestResults
-dotnet test OfficeTranslate.Word.sln -c Release --no-build --no-restore --logger 'trx;LogFileName=full-2318.trx' --results-directory TestResults
+./build.ps1 -Configuration Release
+dotnet test tests/OfficeTranslate.Tests/OfficeTranslate.Tests.csproj -c Release --no-build --no-restore --filter 'FullyQualifiedName~PromptEchoTests|FullyQualifiedName~MixedParagraphFallbackTests|FullyQualifiedName~SourceLanguageProtectorTests|FullyQualifiedName~HostWritebackTests|FullyQualifiedName~WordShapeTextSelectionTests|FullyQualifiedName~PowerPointOcrSelectionTests|FullyQualifiedName~ExcelParallelCellsTests|FullyQualifiedName~SecurityExcelWritebackTests|FullyQualifiedName~FunctionParameterTests' --logger 'trx;LogFileName=focused-2319.trx' --results-directory TestResults
+dotnet test OfficeTranslate.Word.sln -c Release --no-build --no-restore --logger 'trx;LogFileName=full-2319.trx' --results-directory TestResults
 ```
 
 全量测试包含真实窗口、键盘、剪贴板及 Excel COM 集成用例，须在已登录的交互桌面运行。不要通过过滤或跳过测试来声称全量通过。
 
-`VERSION.txt`、三宿主 AssemblyVersion / FileVersion、Core Version 均为 **2.3.18.0**。WiX 的 ProductVersion 和 COM 注册版本由构建脚本读取同一版本文件。
+`VERSION.txt`、三宿主 AssemblyVersion / FileVersion、Core Version 均为 **2.3.19.0**。WiX 的 ProductVersion 和 COM 注册版本由构建脚本读取同一版本文件。
 
 ## 功能使用
 

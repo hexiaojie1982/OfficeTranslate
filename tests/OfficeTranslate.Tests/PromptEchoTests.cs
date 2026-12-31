@@ -19,6 +19,7 @@ namespace OfficeTranslate.Tests
         {
             public readonly List<string> Inputs = new List<string>();
             public readonly List<string> Prompts = new List<string>();
+            public readonly List<string> CacheKeys = new List<string>();
             public string Finish = "stop";
             public Func<string, string> Reply { get; set; } = prompt => prompt;
 
@@ -29,6 +30,7 @@ namespace OfficeTranslate.Tests
                 var messages = (object[])body["messages"];
                 var prompt = (string)((Dictionary<string, object>)messages[0])["content"];
                 Prompts.Add(prompt);
+                if (body.TryGetValue("prompt_cache_key", out var key)) CacheKeys.Add((string)key);
                 Inputs.Add((string)((Dictionary<string, object>)messages[1])["content"]);
                 var answer = Reply(prompt);
                 var response = new { choices = new[] { new { message = new { content = answer }, finish_reason = Finish } } };
@@ -1104,6 +1106,233 @@ namespace OfficeTranslate.Tests
                 Assert.AreEqual("开始" + separators + "End", result.Text);
                 Assert.IsTrue(result.Changed && result.NeedsReview);
                 Assert.AreEqual(1, result.PromptEchoReviews);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("18-01", "Check A and QX-17-A.", "A=部件", "请检查 部件 和 QX-17-A。", null, "请检查 部件 和 QX-17-A。")]
+        [DataRow("18-01", "Check A and QX-17-A.", "A=部件", "请检查 部件 和 QX-17-部件。", "请检查 部件 和 QX-17-部件。", null)]
+        [DataRow("18-01", "Check A and QX-17-A.", "A=部件", "检查部件和QX-17-A、QX-17-A。", "检查部件和qx-17-a。", null)]
+        [DataRow("18-01", "Check A and QX-17-A.", "A=部件\nQX-17-A=机型", "检查部件和机型。", null, "检查部件和机型。")]
+        [DataRow("18-02", "对照API和接口", "接口=API", "Compare API.", "Compare ⟦OT_KEEP_0001⟧.", null)]
+        [DataRow("18-02", "对照API和接口", "接口=API", "Compare API and API.", null, "Compare API and API.")]
+        [DataRow("18-02", "对照API和接口", "接口=API", "Compare API.", "Compare API and ⟦OT_KEEP_0001⟧.", "Compare API and API.")]
+        [DataRow("18-02", "对照API和接口", "接口=API", "Compare API.", "Compare ⟦OT_KEEP_0001⟧ and API.", "Compare API and API.")]
+        [DataRow("18-03", "The lamp is ready.", "", "未翻译：The lamp is ready.", "未翻译：The lamp is ready.", null)]
+        [DataRow("18-03", "The lamp is ready.", "", "OK: The lamp is ready.（未翻译）", "（未翻译）The lamp is ready. OK", null)]
+        [DataRow("18-03", "The lamp is ready.", "", "The lamp is ready.（灯已就绪。）", null, "The lamp is ready.（灯已就绪。）")]
+        [DataRow("18-03", "TEST is ready.", "TEST=新名", "未翻译：新名 is ready.", "未翻译：新名 is ready. OK", null)]
+        [DataRow("18-03", "TEST is ready.", "TEST=新名", "新名 is ready. 未翻译", "新名 is ready. 未翻译", null)]
+        [DataRow("18-04", "램프가 준비되었습니다.", "", "如果术语表或语义要求输出英文词", "如果术语表或语义要求输出英文词", null)]
+        [DataRow("18-04", "Do not cross paragraph boundaries.", "", "不得跨段。", null, "不得跨段。")]
+        [DataRow("18-05", "用API启动", "", "Start API-X.", "Start ⟦OT_KEEP_0001⟧-X.", null)]
+        [DataRow("18-05", "用API启动", "", "Start API/X.", "Start ⟦OT_KEEP_0001⟧/X.", null)]
+        [DataRow("18-05", "用API启动", "", "Start X-API.", "Start X-⟦OT_KEEP_0001⟧.", null)]
+        [DataRow("18-05", "用API启动", "", "Start X/API.", "Start X/⟦OT_KEEP_0001⟧.", null)]
+        [DataRow("18-05", "用API启动", "", "Start API.", null, "Start API.")]
+        [DataRow("18-07", "Translation: Translation: the lamp is ready.", "", "译文：译文：灯已就绪。", null, "译文：译文：灯已就绪。")]
+        [DataRow("18-07", "Translation: Translation: the lamp is ready.", "", "译文：灯已就绪。", null, "Translation: 译文：灯已就绪。")]
+        [DataRow("18-07", "Translation: Translation: the lamp is ready.", "", "翻译结果：译文：译文：灯已就绪。", null, "译文：译文：灯已就绪。")]
+        [DataRow("U1", "예상", "", "예상 → 预计 / 预期 / 预估", "预计", "预计")]
+        [DataRow("U1", "예상", "", "예상 → 预计 / 预期 / 预估", "예상 → 预计 / 预期 / 预估", null)]
+        [DataRow("U1", "예상", "", "预计／预期", "预计 / 预期", null)]
+        [DataRow("U1", "예상", "", "预期", null, "预期")]
+        [DataRow("U1", "예상", "", "예상 -> 预计", "예상 ⇒ 预期", null)]
+        [DataRow("U1", "예상", "", "1. 预计\n2. 预期", "预计 / 预期", null)]
+        [DataRow("U1", "예상", "", "预计（预期/预估）", null, "预计（预期/预估）")]
+        [DataRow("U1", "예상", "", "预计/预期", "预计／预期", null)]
+        [DataRow("U2", "모듈과 모바일을 확인하세요.", "모듈=Module\n모바일=Mobile", "请检查模块和移动。", "请检查Module和Mobile。", "请检查Module和Mobile。")]
+        [DataRow("U2", "모듈과 모바일을 확인하세요.", "모듈=Module\n모바일=Mobile", "请检查模块和移动。", "请检查模块和移动。", null)]
+        [DataRow("U2", "모듈과 모바일을 확인하세요.", "모듈=Module\n모바일=Mobile", "请检查Module和移动。", "请检查Module和Module和Mobile。", null)]
+        [DataRow("U2", "모듈과 모바일을 확인하세요.", "모듈=Module\n모바일=Mobile", "请检查모듈和모바일。", null, "请检查Module和Mobile。")]
+        [DataRow("U2", "모듈/모바일", "모듈=Module\n모바일=Mobile", "Module/Mobile", null, "Module/Mobile")]
+        [DataRow("U2", "모듈/모바일", "모듈=Module\n모바일=Mobile", "模块/移动", "模块/移动", null)]
+        [DataRow("U3", "F/Chip", "", "F/芯片", "⟦OT_KEEP_0001⟧", "F/Chip")]
+        [DataRow("U3", "F/Chip", "", "F/Chip-X", "⟦OT_KEEP_0001⟧-X", null)]
+        [DataRow("U3", "F/Chip", "", "F/Chip", null, "F/Chip")]
+        [DataRow("U3", "F/Chip", "", "F/Chip（未翻译）", "未翻译：⟦OT_KEEP_0001⟧", null)]
+        [DataRow("U3", "F/Chip", "", "F/芯片", "F/芯片", null)]
+        [DataRow("U3", "Check F/Chip.", "", "请检查F/Chip。", null, "请检查F/Chip。")]
+        [DataRow("U3", "Check F/Chip.", "", "请检查F/芯片。", "请检查F/芯片。", null)]
+        [DataRow("U4", "W/Bond", "", "湿键合", "⟦OT_KEEP_0001⟧（金线键合/线焊）", "W/Bond")]
+        [DataRow("U4", "W/Bond", "", "湿键合", "湿键合", null)]
+        [DataRow("U4", "Check W/Bond.", "", "请检查W/Bond。", null, "请检查W/Bond。")]
+        public async Task ParagraphContract(string id, string source, string glossary, string direct, string? retry, string? expected)
+        {
+            var settings = Settings();
+            settings.Glossary = glossary;
+            if (id == "U1" || id == "U2" || source.StartsWith("램")) settings.SourceLanguage = "韩语";
+            if (id == "18-02" || id == "18-05")
+            {
+                settings.SourceLanguage = "简体中文";
+                settings.TargetLanguage = "英语";
+            }
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count % 2 == 1 ? direct : retry!;
+            var changed = expected != null && expected != source;
+            var requests = retry == null ? 1 : 2;
+            var second = source.Replace("API", "⟦OT_KEEP_0001⟧").Replace("F/Chip", "⟦OT_KEEP_0001⟧")
+                .Replace("W/Bond", "⟦OT_KEEP_0001⟧");
+            using (var client = new TranslationClient(handler))
+            {
+                for (var pass = 1; pass <= 2; pass++)
+                {
+                    var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                    Assert.AreEqual(expected ?? source, result.Text, id);
+                    Assert.AreEqual(expected == null ? ParagraphKind.Failed : changed ? ParagraphKind.Clean :
+                        ParagraphKind.ModelSame, result.Paragraphs.Single().Kind);
+                    Assert.AreEqual(changed ? expected : "", result.BilingualText);
+                    CollectionAssert.AreEqual(new[] { changed }, result.ChangedParagraphs);
+                    Assert.AreEqual(changed, result.Changed);
+                    Assert.AreEqual(expected == null, result.NeedsReview);
+                    Assert.IsFalse(result.Partial);
+                    Assert.AreEqual(pass == 2 && expected != null, result.FromCache);
+                    Assert.AreEqual(source.StartsWith("램") ? 1 : 0, result.PromptEchoReviews);
+                    Assert.AreEqual(0, result.FallbackReviewParagraphs + result.FallbackTranslatedParagraphs);
+                    Assert.AreEqual(source, result.Paragraphs[0].Source);
+                    Assert.AreEqual(expected ?? source, result.Paragraphs[0].Text);
+                    if (id == "18-02") Assert.AreEqual(0, result.Paragraphs[0].Anchors.Count);
+                    var rounds = expected == null ? pass : 1;
+                    CollectionAssert.AreEqual(Enumerable.Range(0, rounds).SelectMany(_ =>
+                        requests == 1 ? new[] { source } : new[] { source, second }).ToArray(), handler.Inputs);
+                    foreach (var prompt in handler.Prompts)
+                    {
+                        if (source.StartsWith("램")) StringAssert.Contains(prompt, direct);
+                        if (id == "U2")
+                        {
+                            StringAssert.Contains(prompt, "모듈 → Module");
+                            StringAssert.Contains(prompt, "모바일 → Mobile");
+                        }
+                    }
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("\u2028")]
+        [DataRow("\u2029")]
+        [DataRow("\v")]
+        [DataRow("\f")]
+        public async Task GlossarySoftBoundary_18_10(string separator)
+        {
+            var settings = Settings();
+            settings.Glossary = "TEST=首" + separator + "次";
+            var handler = new Handler();
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync("TEST", settings, CancellationToken.None);
+                Assert.AreEqual("首", result.Text);
+                Assert.AreEqual("首", result.BilingualText);
+                CollectionAssert.AreEqual(new[] { true }, result.ChangedParagraphs);
+                Assert.AreEqual(0, handler.Inputs.Count);
+            }
+        }
+
+        [TestMethod]
+        public async Task LabelAndWrapperMatrix_18_07()
+        {
+            var settings = Settings();
+            var handler = new Handler();
+            using (var client = new TranslationClient(handler))
+            {
+                for (var count = 0; count <= 2; count++)
+                for (var wrappers = 0; wrappers <= 3; wrappers++)
+                {
+                    settings.Model = Guid.NewGuid().ToString("N");
+                    var source = string.Concat(Enumerable.Repeat("Translation: ", count)) + "The lamp is ready.";
+                    var expected = string.Concat(Enumerable.Repeat("译文：", count)) + "灯上写着“译文：就绪”。";
+                    var reply = string.Concat(Enumerable.Repeat("翻译结果：", wrappers)) + expected;
+                    if (wrappers == 3) reply = "原文：“" + source + "” 译文：" + reply;
+                    handler.Reply = _ => reply;
+                    for (var pass = 0; pass < 2; pass++)
+                    {
+                        var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                        Assert.AreEqual(expected, result.Text, reply);
+                        Assert.AreEqual(expected, result.BilingualText);
+                        Assert.AreEqual(pass == 1, result.FromCache);
+                        Assert.AreEqual(ParagraphKind.Clean, result.Paragraphs.Single().Kind);
+                        Assert.AreEqual(count * 4 + wrappers + 1, handler.Inputs.Count);
+                    }
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task GroupAndStandaloneDoNotShareCache()
+        {
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count == 1 ? "首项⟦OT_SEG_01⟧末项" : "独立首项";
+            var settings = Settings();
+            using (var client = new TranslationClient(handler))
+            {
+                var context = new TranslationClient.ContextTranslator(client, settings);
+                var group = await context.TranslateGroupAsync(new[] { "First", "Last" }, CancellationToken.None);
+                CollectionAssert.AreEqual(new[] { "首项", "末项" }, group.Select(r => r.Text).ToArray());
+                var first = await context.TranslateTextAsync("First", CancellationToken.None);
+                var second = await context.TranslateTextAsync("First", CancellationToken.None);
+                Assert.AreEqual("独立首项", first.Text);
+                Assert.AreEqual(first.Text, second.Text);
+                Assert.IsFalse(first.FromCache);
+                Assert.IsTrue(second.FromCache);
+                CollectionAssert.AreEqual(new[] { "First\n⟦OT_SEG_01⟧\nLast", "First" }, handler.Inputs);
+            }
+        }
+
+        [TestMethod]
+        public async Task IssuedPromptKeysIncludeOnlyMatchedPairs()
+        {
+            var settings = Settings();
+            settings.BaseUrl = "https://api.openai.com/v1";
+            settings.Glossary = "A=零件\nB=器件\nC=未使用";
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count == 1 ? "检查零件和零件。" : "检查器件。";
+            using (var client = new TranslationClient(handler))
+            {
+                Assert.AreEqual("检查零件和零件。", await client.TranslateAsync("Check A and A.", settings, CancellationToken.None));
+                Assert.AreEqual("检查器件。", await client.TranslateAsync("Check B.", settings, CancellationToken.None));
+                CollectionAssert.AreEqual(new[] { "Check A and A.", "Check B." }, handler.Inputs);
+                Assert.AreEqual(2, handler.CacheKeys.Count);
+                Assert.AreNotEqual(handler.CacheKeys[0], handler.CacheKeys[1]);
+                for (var i = 0; i < 2; i++)
+                {
+                    var prompt = handler.Prompts[i];
+                    var expected = i == 0 ? "A → 零件" : "B → 器件";
+                    Assert.AreEqual(expected, prompt.Substring(prompt.LastIndexOf('\n') + 1));
+                    Assert.IsFalse(prompt.Contains("未使用"));
+                    using (var sha = System.Security.Cryptography.SHA256.Create())
+                    {
+                        var bytes = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(prompt));
+                        Assert.AreEqual("ot-" + Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_'),
+                            handler.CacheKeys[i]);
+                    }
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("First", "上一次结果没有完成翻译", false)]
+        [DataRow("用API启动", "每个 ⟦OT_KEEP_0001⟧ 类标记原样保留一次", true)]
+        [DataRow("用API启动", "不得跨段。", false)]
+        public async Task RetryEchoUsesIssuedClauses(string source, string fragment, bool protectedEcho)
+        {
+            var settings = Settings();
+            if (source.Contains("API")) settings.SourceLanguage = "简体中文";
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count % 2 == 1 ? source : fragment;
+            using (var client = new TranslationClient(handler))
+            {
+                for (var pass = 1; pass <= 2; pass++)
+                {
+                    var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                    Assert.AreEqual(source, result.Text);
+                    Assert.AreEqual("", result.BilingualText);
+                    Assert.AreEqual(ParagraphKind.Failed, result.Paragraphs.Single().Kind);
+                    Assert.IsFalse(result.FromCache || result.Changed);
+                    Assert.AreEqual(fragment == "不得跨段。" ? 0 : 1, result.PromptEchoReviews);
+                    Assert.AreEqual(2 * pass, handler.Inputs.Count);
+                    StringAssert.Contains(handler.Prompts.Last(), fragment);
+                    Assert.AreEqual(protectedEcho || fragment == "不得跨段。", handler.Inputs.Last().Contains("OT_KEEP"));
+                }
             }
         }
     }

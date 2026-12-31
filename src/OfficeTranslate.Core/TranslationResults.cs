@@ -7,44 +7,107 @@ using System.Text;
 
 namespace OfficeTranslate.Core
 {
+    internal enum ParagraphKind { Clean, Warning, Failed, ModelSame, LocalSame, Skipped }
+
+    internal readonly struct Anchor
+    {
+        internal Anchor(int start, int length, int targetStart, int targetLength)
+        {
+            Start = start;
+            Length = length;
+            TargetStart = targetStart;
+            TargetLength = targetLength;
+        }
+        internal int Start { get; }
+        internal int Length { get; }
+        internal int TargetStart { get; }
+        internal int TargetLength { get; }
+        internal Anchor Shift(int source, int target) => new Anchor(Start + source, Length, TargetStart + target, TargetLength);
+    }
+
+    internal sealed class ParagraphState
+    {
+        internal ParagraphState(int number, string separator, string source, string text, ParagraphKind kind,
+            Anchor[]? anchors = null, int echoes = 0, bool fallback = false)
+        {
+            Number = number;
+            Separator = separator;
+            Source = source;
+            Text = text;
+            Kind = kind;
+            Anchors = Array.AsReadOnly(anchors ?? Array.Empty<Anchor>());
+            Echoes = echoes;
+            Fallback = fallback;
+        }
+        internal int Number { get; }
+        internal string Separator { get; }
+        internal string Source { get; }
+        internal string Text { get; }
+        internal ParagraphKind Kind { get; }
+        internal IReadOnlyList<Anchor> Anchors { get; }
+        internal int Echoes { get; }
+        internal bool Fallback { get; }
+        internal bool Writable => Kind == ParagraphKind.Clean || Kind == ParagraphKind.Warning;
+        internal bool Review => Kind == ParagraphKind.Failed || Kind == ParagraphKind.Warning;
+
+        internal ParagraphState Pad(string original, bool fallback)
+        {
+            var offset = original.Length - original.TrimStart().Length;
+            var padded = original.Substring(0, offset) + Text + original.Substring(offset + Source.Length);
+            return new ParagraphState(Number, Separator, original, padded, Kind,
+                Anchors.Select(a => a.Shift(offset, offset)).ToArray(), Echoes, fallback);
+        }
+
+        internal static ParagraphState Merge(ParagraphPlan plan, List<ParagraphState> pieces)
+        {
+            if (pieces.Any(p => p.Kind == ParagraphKind.Failed))
+                return plan.State(ParagraphKind.Failed, plan.Text, echoes: pieces.Sum(p => p.Echoes));
+            var anchors = new List<Anchor>();
+            var source = 0;
+            var target = 0;
+            foreach (var piece in pieces)
+            {
+                anchors.AddRange(piece.Anchors.Select(a => a.Shift(source, target)));
+                source += piece.Source.Length;
+                target += piece.Text.Length;
+            }
+            var kind = pieces.Any(p => p.Review) ? ParagraphKind.Warning :
+                pieces.Any(p => p.Writable) ? ParagraphKind.Clean :
+                pieces.Any(p => p.Kind == ParagraphKind.ModelSame) ? ParagraphKind.ModelSame : ParagraphKind.LocalSame;
+            return plan.State(kind, string.Concat(pieces.Select(p => p.Text)), anchors.ToArray());
+        }
+    }
+
     public sealed class TranslationResult
     {
-        internal TranslationResult(string text, bool changed, bool fromCache, bool skippedNoSource, bool needsReview,
-            int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0, bool partial = false)
+        internal TranslationResult(IEnumerable<ParagraphState> states, bool fromCache = false)
         {
-            Partial = partial;
-            Text = text;
-            Changed = changed;
+            Paragraphs = Array.AsReadOnly(states.ToArray());
             FromCache = fromCache;
-            SkippedNoSource = skippedNoSource;
-            NeedsReview = needsReview;
-            FallbackTranslatedParagraphs = fallbackTranslatedParagraphs;
-            FallbackReviewParagraphs = fallbackReviewParagraphs;
-            PromptEchoReviews = promptEchoReviews;
+            Text = string.Concat(Paragraphs.Select(p => p.Separator + p.Text));
+            Changed = Paragraphs.Any(p => p.Writable);
+            NeedsReview = Paragraphs.Any(p => p.Review);
+            Partial = Changed && Paragraphs.Any(p => p.Kind == ParagraphKind.Failed);
+            SkippedNoSource = Paragraphs.All(p => p.Kind == ParagraphKind.Skipped);
+            if (!fromCache)
+            {
+                PromptEchoReviews = Paragraphs.Sum(p => p.Echoes);
+                FallbackTranslatedParagraphs = Paragraphs.Count(p => p.Fallback && p.Writable);
+                FallbackReviewParagraphs = Paragraphs.Count(p => p.Fallback && p.Kind == ParagraphKind.Failed);
+            }
         }
 
+        internal IReadOnlyList<ParagraphState> Paragraphs { get; }
         internal bool Partial { get; }
-        internal TextGlossary? Glossary { get; set; }
-        internal bool[]? ChangedParagraphs { get; private set; }
-        internal bool CacheableSame { get; private set; }
-
-        internal void AlignParagraphs(string source)
-        {
-            var original = TranslationClient.ParagraphSeparators.Split(source);
-            var translated = TranslationClient.ParagraphSeparators.Split(Text);
-            if (original.Length != translated.Length)
-                throw new InvalidOperationException("Inconsistent translation paragraph boundaries.");
-            ChangedParagraphs = original.Where((_, i) => i % 2 == 0)
-                .Select((value, i) => value != translated[2 * i]).ToArray();
-        }
+        internal bool[] ChangedParagraphs => Paragraphs.Select(p => p.Writable).ToArray();
 
         // Both the text and the formatting use these indices into the split text.
         internal IEnumerable<int> BilingualParts()
         {
             var previous = false;
-            for (var i = 0; i < ChangedParagraphs!.Length; i++)
+            for (var i = 0; i < Paragraphs.Count; i++)
             {
-                if (!ChangedParagraphs[i]) continue;
+                if (!Paragraphs[i].Writable) continue;
                 if (previous) yield return 2 * i - 1;
                 yield return 2 * i;
                 previous = true;
@@ -58,14 +121,11 @@ namespace OfficeTranslate.Core
             get
             {
                 if (!Changed) return string.Empty;
-                if (ChangedParagraphs == null) return Text;
-                var parts = TranslationClient.ParagraphSeparators.Split(Text);
-                return string.Concat(BilingualParts().Select(index => parts[index]));
+                return string.Concat(BilingualParts().Select(index => index % 2 == 0 ?
+                    Paragraphs[index / 2].Text : Paragraphs[index / 2 + 1].Separator));
             }
         }
 
-        internal static TranslationResult Same(string text, bool cacheable = false) =>
-            new TranslationResult(text, false, false, false, false) { CacheableSame = cacheable };
         public string Text { get; }
         public bool Changed { get; }
         public bool FromCache { get; }
@@ -75,18 +135,23 @@ namespace OfficeTranslate.Core
         public int PromptEchoReviews { get; }
         public int FallbackReviewParagraphs { get; }
 
+        // Adapters for injected translators and host-local skips.
+        private static TranslationResult Single(string text, ParagraphKind kind, bool cached = false) =>
+            new TranslationResult(new[] { new ParagraphState(0, "", text, text, kind) }, cached);
         internal static TranslationResult Translated(string text, bool needsReview = false,
             int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0) =>
-            new TranslationResult(text, true, false, false, needsReview, fallbackTranslatedParagraphs, fallbackReviewParagraphs, promptEchoReviews, fallbackReviewParagraphs > 0);
-
+            fallbackReviewParagraphs == 0 ? Single(text, needsReview ? ParagraphKind.Warning : ParagraphKind.Clean) :
+            new TranslationResult(Enumerable.Range(0, fallbackTranslatedParagraphs + fallbackReviewParagraphs)
+                .Select(i => new ParagraphState(i, "", i == 0 ? text : "", i == 0 ? text : "",
+                    i < fallbackTranslatedParagraphs ? ParagraphKind.Clean : ParagraphKind.Failed,
+                    echoes: i == 0 ? promptEchoReviews : 0, fallback: true)));
         internal static TranslationResult Cached(string text, bool changed = true) =>
-            new TranslationResult(text, changed, true, false, false);
-
-        internal static TranslationResult Skipped(string text) =>
-            new TranslationResult(text, false, false, true, false);
-
+            Single(text, changed ? ParagraphKind.Clean : ParagraphKind.ModelSame, true);
+        internal static TranslationResult Skipped(string text) => Single(text, ParagraphKind.Skipped);
         internal static TranslationResult Unchanged(string text, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0) =>
-            new TranslationResult(text, false, false, false, true, 0, fallbackReviewParagraphs, promptEchoReviews, fallbackReviewParagraphs > 0);
+            new TranslationResult(Enumerable.Range(0, Math.Max(1, fallbackReviewParagraphs))
+                .Select(i => new ParagraphState(i, "", i == 0 ? text : "", i == 0 ? text : "",
+                    ParagraphKind.Failed, echoes: i == 0 ? promptEchoReviews : 0, fallback: fallbackReviewParagraphs > 0)));
     }
 
     public sealed class TextBlockFailure
@@ -199,8 +264,8 @@ namespace OfficeTranslate.Core
     internal static class TranslationSessionCache
     {
         private const int MaximumEntries = 2000;
-        private static readonly ConcurrentDictionary<string, string> Entries =
-            new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        private static readonly ConcurrentDictionary<string, ParagraphState[]> Entries =
+            new ConcurrentDictionary<string, ParagraphState[]>(StringComparer.Ordinal);
         private static readonly ConcurrentQueue<string> InsertionOrder = new ConcurrentQueue<string>();
 
         public static string CreateKey(TranslationSettings settings, string text)
@@ -222,16 +287,35 @@ namespace OfficeTranslate.Core
             return Hash(material);
         }
 
-        public static bool TryGet(string key, out string translated) => Entries.TryGetValue(key, out translated);
-
-        public static void Store(string key, string translated)
+        public static bool TryGet(string key, out TranslationResult result)
         {
-            if (!Entries.TryAdd(key, translated))
+            if (Entries.TryGetValue(key, out var states))
             {
-                Entries[key] = translated;
-                return;
+                result = new TranslationResult(states, true);
+                return true;
             }
+            result = null!;
+            return false;
+        }
 
+        public static void TryStoreCompleted(string key, string source, TranslationResult completed,
+            System.Threading.CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var states = completed.Paragraphs;
+            if (states.Any(p => p.Kind != ParagraphKind.Clean && p.Kind != ParagraphKind.ModelSame &&
+                p.Kind != ParagraphKind.LocalSame && p.Kind != ParagraphKind.Skipped) ||
+                !states.Any(p => p.Kind == ParagraphKind.Clean || p.Kind == ParagraphKind.ModelSame))
+                return;
+            var parts = TranslationClient.ParagraphSeparators.Split(source);
+            if (parts.Length != 2 * states.Count - 1) return;
+            for (var i = 0; i < states.Count; i++)
+                if (states[i].Number != i || states[i].Source != parts[2 * i] ||
+                    (i == 0 && states[i].Separator.Length != 0) ||
+                    (i > 0 && states[i].Separator != parts[2 * i - 1]) ||
+                    TranslationClient.ParagraphSeparators.IsMatch(states[i].Text)) return;
+            token.ThrowIfCancellationRequested();
+            if (!Entries.TryAdd(key, states.ToArray())) return;
             InsertionOrder.Enqueue(key);
             while (Entries.Count > MaximumEntries && InsertionOrder.TryDequeue(out var oldest))
                 Entries.TryRemove(oldest, out _);

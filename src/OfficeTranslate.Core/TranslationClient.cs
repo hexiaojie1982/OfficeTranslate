@@ -47,8 +47,6 @@ namespace OfficeTranslate.Core
         // threshold was not measured in the target .NET Framework 4.8 runtime;
         // verify there before quoting a number.)
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-        private static readonly ConcurrentDictionary<string, PromptDescriptor> PromptDescriptors =
-            new ConcurrentDictionary<string, PromptDescriptor>(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<string, bool> PromptCacheKeySupport =
             new ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         private bool _configured;
@@ -72,63 +70,59 @@ namespace OfficeTranslate.Core
         public async Task<TranslationResult> TranslateDetailedAsync(string text, TranslationSettings settings, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!HasLetters(text)) return TranslationResult.Skipped(text);
+            var glossary = new TextGlossary(settings.Glossary);
+            var plans = ParagraphPlan.Analyze(text, settings.SourceLanguage, glossary);
+            if (!text.Any(char.IsLetter)) return new TranslationResult(plans.Select(p => p.State(ParagraphKind.Skipped, p.Text)));
             settings.Validate();
             Configure(settings);
             var cacheKey = TranslationSessionCache.CreateKey(settings, text);
-            var glossary = new TextGlossary(settings.Glossary);
-            if (TranslationSessionCache.TryGet(cacheKey, out var cached))
-            {
-                var hit = TranslationResult.Cached(cached, cached != text);
-                hit.Glossary = glossary;
-                hit.AlignParagraphs(text);
-                return hit;
-            }
+            if (TranslationSessionCache.TryGet(cacheKey, out var hit)) return hit;
 
-            var results = new List<TranslationResult>();
-            var hasMultipleParagraphs = ParagraphSeparators.IsMatch(text);
-            foreach (var chunk in SplitTranslatableRuns(text, settings, glossary))
+            var results = new List<ParagraphState>();
+            for (var index = 0; index < plans.Length;)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var pieces = Split(chunk.Text, settings.MaxCharactersPerChunk, glossary).ToArray();
-                var fragments = new List<TranslationResult>();
-                foreach (var piece in pieces)
+                var plan = plans[index++];
+                var local = plan.Local();
+                if (local != null)
+                {
+                    results.Add(local);
+                    continue;
+                }
+                var max = settings.MaxCharactersPerChunk;
+                var length = plan.Text.Length;
+                var first = index - 1;
+                while (index < plans.Length && plans[index].Language == plan.Language && plans[index].Local() == null &&
+                    length + plans[index].Separator.Length + plans[index].Text.Length <= max)
+                {
+                    length += plans[index].Separator.Length + plans[index].Text.Length;
+                    index++;
+                }
+                if (index > first + 1)
+                {
+                    var block = new ProtectedTranslationText(plans.Skip(first).Take(index - first).ToArray());
+                    results.AddRange(await TranslateBlockAsync(block, settings, cancellationToken).ConfigureAwait(false));
+                    continue;
+                }
+                var pieces = new List<ParagraphState>();
+                foreach (var fragment in plan.Split(max))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     try
                     {
-                        fragments.Add(await TranslateChunkAsync(piece, chunk.SourceLanguage, settings, glossary, cancellationToken)
-                            .ConfigureAwait(false));
+                        pieces.Add(fragment.Local() ?? await TranslateSingleAsync(fragment, settings, cancellationToken).ConfigureAwait(false));
                     }
-                    catch (EmptyTranslationResponseException) when (hasMultipleParagraphs)
+                    catch (EmptyTranslationResponseException) when (plans.Length > 1)
                     {
-                        fragments.Add(TranslationResult.Unchanged(piece));
+                        pieces.Add(fragment.State(ParagraphKind.Failed, fragment.Text));
                     }
-                    if (!fragments.Last().Changed && fragments.Last().NeedsReview) break;
+                    if (pieces.Last().Kind == ParagraphKind.Failed) break;
                 }
-                var result = fragments.Count == 1 ? fragments[0] :
-                    FormattedText.Combine(string.Concat(fragments.Select(r => r.Text)), fragments);
-                if (pieces.Length > 1 && fragments.Any(r => !r.Changed && r.NeedsReview))
-                    result = TranslationResult.Unchanged(chunk.Text, promptEchoReviews: fragments.Sum(r => r.PromptEchoReviews));
-                results.Add(result);
+                results.Add(pieces.Count == 1 && pieces[0].Source == plan.Text ? pieces[0] : ParagraphState.Merge(plan, pieces));
             }
-            var completed = FormattedText.Combine(string.Concat(results.Select(r => r.Text)), results);
-            completed.AlignParagraphs(text);
-            completed.Glossary = glossary;
-            if (!completed.NeedsReview && (completed.Changed || results.Any(r => r.CacheableSame)))
-                TranslationSessionCache.Store(cacheKey, completed.Text);
+            var completed = new TranslationResult(results);
+            TranslationSessionCache.TryStoreCompleted(cacheKey, text, completed, cancellationToken);
             return completed;
-        }
-
-        private static TranslationResult Assemble(string[] sources, List<TranslationResult> results)
-        {
-            var output = new StringBuilder();
-            for (var i = 0; i < results.Count; i++)
-            {
-                if (i > 0) output.Append(sources[2 * i - 1]);
-                output.Append(results[i].Text);
-            }
-            return FormattedText.Combine(output.ToString(), results);
         }
 
         public async Task<IReadOnlyList<string>> GetModelsAsync(TranslationSettings settings, CancellationToken cancellationToken)
@@ -317,278 +311,98 @@ namespace OfficeTranslate.Core
             }
         }
 
-        internal static readonly Regex Literals = new Regex(
-            @"⟦OT_KEEP_\d+⟧|(?<![A-Za-z0-9_])(?=[A-Za-z0-9._/-]*[A-Za-z])(?=[A-Za-z0-9._/-]*\d)[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)*(?![A-Za-z0-9_])|" +
-            @"(?<![A-Za-z0-9_])\d+(?:[.,]\d+)*(?:[ \t]?(?:mA|A|mV|V|kV|ms|s|Hz|kHz|MHz|GHz|kg|g|mm|cm|m|km|W|kW|GB|MB|°C|%)(?![A-Za-z]))?");
+        private static string Direction(ParagraphPlan[] plans, TranslationSettings settings) =>
+            SourceLanguageProtector.IsAutomatic(settings.SourceLanguage) && plans.Any(p => p.TargetOnly) ? "" : plans[0].Language!;
 
-        private static bool IsIdentifier(string text)
+        private async Task<ParagraphState> TranslateSingleAsync(ParagraphPlan plan, TranslationSettings settings, CancellationToken token)
         {
-            var value = text.Trim();
-            var match = Literals.Match(value);
-            return match.Success && match.Length == value.Length && value.Any(SourceLanguageProtector.IsLatin) &&
-                value.Any(char.IsDigit) && !value.Any(char.IsWhiteSpace);
+            var part = new ProtectedTranslationText(new[] { plan });
+            var prompt = GetPromptDescriptor(settings, Direction(part.Plans, settings), PromptMode.Direct, part.Pairs);
+            var response = await SendTranslationRequestAsync(plan.Text, prompt, settings, token).ConfigureAwait(false);
+            var verdict = Decide(plan, response.Content, response.Truncated, prompt, settings);
+            return verdict.Accepted ? verdict.State : await RetrySingleAsync(part, settings, token, false,
+                verdict.Reason == Rejection.Empty).ConfigureAwait(false);
         }
 
-        private async Task<TranslationResult> TranslateChunkAsync(string text, string? sourceLanguage, TranslationSettings settings,
-            TextGlossary glossary, CancellationToken token)
+        private async Task<ParagraphState> RetrySingleAsync(ProtectedTranslationText part, TranslationSettings settings,
+            CancellationToken token, bool header, bool firstEmpty = false)
         {
-            if (sourceLanguage == null || !HasLetters(text)) return TranslationResult.Skipped(text);
-            var trimmed = text.Trim();
-            var local = glossary.TargetFor(trimmed);
-            if (IsIdentifier(text) && local == null) return TranslationResult.Same(text);
-            if (!SourceLanguageProtector.IsAutomatic(settings.SourceLanguage) &&
-                !SourceLanguageProtector.ContainsSourceLetter(text, settings.SourceLanguage))
-                return TranslationResult.Skipped(text);
-            if (local != null)
-                return local == trimmed ? TranslationResult.Same(text) :
-                    TranslationResult.Translated(text.Substring(0, text.Length - text.TrimStart().Length) +
-                        local + text.Substring(text.TrimEnd().Length));
-            var part = SourceLanguageProtector.Protect(text, settings.SourceLanguage, glossary.MatchTerms(text));
-            if (part.IsFullyProtected) return TranslationResult.Skipped(text);
-            return await TranslateMixedLanguageChunkAsync(part, sourceLanguage, settings, glossary, token).ConfigureAwait(false);
+            var (response, prompt) = await RetryAsync(part, settings, token).ConfigureAwait(false);
+            var plan = part.Plans[0];
+            if (firstEmpty && !response.Truncated && !part.HasProtectedSegments && !part.Pairs.Any() &&
+                string.IsNullOrWhiteSpace(response.Content)) throw new EmptyTranslationResponseException();
+            return Decide(plan, response.Content, response.Truncated, prompt, settings, header,
+                part.HasProtectedSegments ? part : null).State;
         }
 
-        private static TranslationResult? AcceptGlossaryTranslation(ProtectedTranslationText part, string candidate,
-            TranslationSettings settings)
+        private async Task<(ModelResponse Response, PromptDescriptor Prompt)> RetryAsync(ProtectedTranslationText part,
+            TranslationSettings settings, CancellationToken token)
         {
-            var original = part.OriginalText;
-            var source = original;
-            var prose = candidate;
-            var replacements = new List<(int Start, int Length, string Value)>();
-            var pairs = part.Pairs.GroupBy(p => p.Source, StringComparer.OrdinalIgnoreCase)
-                .Select(g => (Source: g.Key, Target: g.First().Target, Count: g.Count())).ToArray();
-            var required = pairs.GroupBy(p => p.Target).ToDictionary(g => g.Key, g => g.Sum(p => p.Count));
-            var remaining = new Dictionary<string, int>(required);
-            var available = pairs.ToDictionary(p => p.Source, p => p.Count, StringComparer.OrdinalIgnoreCase);
-            var used = new bool[candidate.Length];
-            foreach (Match literal in Literals.Matches(candidate))
-                if (IsIdentifier(literal.Value) && !pairs.Any(p => p.Target == literal.Value ||
-                    p.Source.Equals(literal.Value, StringComparison.OrdinalIgnoreCase)))
-                    for (var i = literal.Index; i < literal.Index + literal.Length; i++) used[i] = true;
-
-            // Allocate spans only on the original reply. A spelling can play both roles
-            // in a chain, but each occurrence can satisfy just one target quota.
-            var occurrences = new List<Match>();
-            var names = pairs.SelectMany(p => new[] { p.Source, p.Target }).Distinct(StringComparer.OrdinalIgnoreCase);
-            foreach (var name in names.OrderByDescending(n => n.Length))
-                foreach (Match match in Regex.Matches(candidate, TextGlossary.Pattern(name),
-                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
-                {
-                    if (used.Skip(match.Index).Take(match.Length).Any(x => x)) continue;
-                    for (var i = match.Index; i < match.Index + match.Length; i++) used[i] = true;
-                    occurrences.Add(match);
-                }
-            if (occurrences.Count != part.Pairs.Count()) return null;
-            var pending = occurrences.GroupBy(m => m.Value, StringComparer.Ordinal).ToList();
-            while (pending.Count > 0)
-            {
-                var allocated = false;
-                foreach (var group in pending.ToArray())
-                {
-                    var pair = pairs.FirstOrDefault(p => p.Source.Equals(group.Key, StringComparison.OrdinalIgnoreCase));
-                    var count = group.Count();
-                    remaining.TryGetValue(group.Key, out var direct);
-                    var canCorrect = pair.Source != null && available[pair.Source] >= count &&
-                        remaining[pair.Target] >= count;
-                    // Defer a spelling that could be either an original or a translation
-                    // until other groups establish which quota it must fill.
-                    if (direct > 0 && canCorrect && pair.Target != group.Key) continue;
-                    var target = group.Key;
-                    if (direct < count)
-                    {
-                        if (direct != 0 || !canCorrect) return null;
-                        target = pair.Target!;
-                        available[pair.Source] -= count;
-                    }
-                    remaining[target] -= count;
-                    foreach (var match in group)
-                        replacements.Add((match.Index, match.Length, target));
-                    pending.Remove(group);
-                    allocated = true;
-                }
-                if (allocated) continue;
-                // A complete set of already translated terms (including a cycle)
-                // needs no correction. Otherwise the positions are ambiguous.
-                if (pending.Any(g => !remaining.TryGetValue(g.Key, out var count) || count != g.Count())) return null;
-                foreach (var group in pending)
-                {
-                    remaining[group.Key] = 0;
-                    foreach (var match in group)
-                        replacements.Add((match.Index, match.Length, group.Key));
-                }
-                break;
-            }
-            if (remaining.Values.Any(count => count != 0)) return null;
-            foreach (var item in replacements.OrderByDescending(r => r.Start))
-            {
-                candidate = candidate.Remove(item.Start, item.Length).Insert(item.Start, item.Value);
-                prose = prose.Remove(item.Start, item.Length);
-            }
-            // Recheck the final spelling and boundaries, including newly adjacent terms.
-            var verified = new bool[candidate.Length];
-            var models = Literals.Matches(candidate).Cast<Match>().Where(m => IsIdentifier(m.Value)).ToArray();
-            foreach (var model in models)
-                if (!required.ContainsKey(model.Value))
-                    for (var i = model.Index; i < model.Index + model.Length; i++) verified[i] = true;
-            foreach (var target in required.Keys.OrderByDescending(t => t.Length))
-            {
-                var count = 0;
-                foreach (Match match in Regex.Matches(candidate, TextGlossary.Pattern(target)))
-                {
-                    if (verified.Skip(match.Index).Take(match.Length).Any(x => x)) continue;
-                    for (var i = match.Index; i < match.Index + match.Length; i++) verified[i] = true;
-                    count++;
-                }
-                if (count != required[target]) return null;
-            }
-            foreach (var pair in pairs)
-                foreach (Match match in Regex.Matches(candidate, TextGlossary.Pattern(pair.Source),
-                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
-                    if (!verified.Skip(match.Index).Take(match.Length).All(x => x))
-                        return null;
-            if (part.Terms != null)
-                foreach (var term in part.Terms.OrderByDescending(t => t.Key))
-                    source = source.Remove(term.Key, term.Value.Length);
-
-            var literals = Literals.Matches(source).Cast<Match>().Select(m => m.Value).ToArray();
-            if (!literals.OrderBy(x => x, StringComparer.Ordinal).SequenceEqual(
-                Literals.Matches(prose).Cast<Match>().Select(m => m.Value).OrderBy(x => x, StringComparer.Ordinal)))
-                return null;
-            source = Literals.Replace(source, "");
-            prose = Literals.Replace(prose, "");
-            foreach (var segment in part.Segments)
-            {
-                source = source.Replace(segment.Value, "");
-                prose = prose.Replace(segment.Value, "");
-            }
-            return AcceptTranslation(original, candidate, settings, source, prose);
+            var prompt = GetPromptDescriptor(settings, Direction(part.Plans, settings),
+                part.HasProtectedSegments ? PromptMode.Protected : PromptMode.Strict, part.Pairs);
+            var response = await SendTranslationRequestAsync(part.Text, prompt, settings, token, true).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            return (response, prompt);
         }
 
-        private static TranslationResult? ValidateCandidate(ProtectedTranslationText part, string output, TranslationSettings settings)
+        private async Task<ParagraphState[]> TranslateBlockAsync(ProtectedTranslationText block, TranslationSettings settings,
+            CancellationToken token)
         {
-            var original = part.OriginalText;
-            var candidate = StripTranslationPrefix(original, output);
-            if (string.IsNullOrWhiteSpace(candidate) || IsPromptEcho(original, candidate, settings) ||
-                (candidate.Contains("OT_KEEP") && !original.Contains("OT_KEEP")) ||
-                !part.PreservesProtectedSegmentsInOrder(candidate)) return null;
-            return AcceptGlossaryTranslation(part, candidate, settings);
-        }
-
-        private async Task<TranslationResult> TranslateMixedLanguageChunkAsync(ProtectedTranslationText part,
-            string language, TranslationSettings settings, TextGlossary glossary, CancellationToken token)
-        {
-            var original = part.OriginalText;
-            language = PromptLanguage(settings, language, original);
-            var prompt = GetPromptDescriptor(settings, language, PromptMode.Direct, part.Pairs);
-            var response = await SendTranslationRequestAsync(original, prompt, settings, token).ConfigureAwait(false);
-            var sources = ParagraphSeparators.Split(original);
-            if (sources.Length == 1)
+            var plans = block.Plans;
+            var prompt = GetPromptDescriptor(settings, Direction(plans, settings), PromptMode.Direct, block.Pairs);
+            var response = await SendTranslationRequestAsync(block.OriginalText, prompt, settings, token).ConfigureAwait(false);
+            Verdict[] Evaluate(bool retry)
             {
-                var accepted = response.Truncated ? null : ValidateCandidate(part, response.Content, settings);
-                return accepted ?? await RetryUnchangedChunkAsync(part, language, settings, token,
-                    string.IsNullOrWhiteSpace(response.Content)).ConfigureAwait(false);
-            }
-
-            var candidates = response.Truncated ? null : Align(sources, response.Content);
-            var parts = sources.Where((_, i) => i % 2 == 0)
-                .Select(s => SourceLanguageProtector.Protect(s, settings.SourceLanguage, glossary.MatchTerms(s))).ToArray();
-            var results = new TranslationResult?[parts.Length];
-            void Validate(string[] values)
-            {
-                for (var i = 0; i < parts.Length; i++)
-                    results[i] = ValidateCandidate(parts[i], values[2 * i], settings);
-            }
-            if (candidates != null) Validate(candidates);
-            if (!results.Any(r => r != null))
-            {
-                response = await RetryAsync(part, language, settings, token).ConfigureAwait(false);
-                if (!response.Truncated && IsPromptEcho(original, response.Content, settings))
-                    return TranslationResult.Unchanged(original, promptEchoReviews: 1);
-                candidates = response.Truncated ? null : Align(sources, response.Content);
-                if (candidates != null) Validate(candidates);
-                if (!results.Any(r => r != null))
+                var values = response.Truncated ? null : block.Align(response.Content, retry);
+                if (values == null)
                 {
-                    if (SourceLanguageProtector.IsAutomatic(settings.SourceLanguage))
-                        return TranslationResult.Unchanged(original);
-                    return await TranslateMixedParagraphFallbackAsync(sources, settings, glossary, token).ConfigureAwait(false);
+                    var echo = !response.Truncated && Echo(block.OriginalText, response.Content, settings, prompt);
+                    return plans.Select((p, i) => Reject(p, echo && i == 0 ? Rejection.Echo : Rejection.Structure)).ToArray();
                 }
-                for (var i = 0; i < parts.Length; i++)
-                    if (results[i] == null) results[i] = TranslationResult.Unchanged(parts[i].OriginalText);
+                return plans.Select((p, i) => Decide(p, values[i], false, prompt, settings, false,
+                    retry ? block : null, i)).ToArray();
             }
-            for (var i = 0; i < parts.Length; i++)
-                if (results[i] == null)
+
+            var verdicts = Evaluate(false);
+            if (verdicts.Any(v => v.Accepted))
+            {
+                for (var i = 0; i < plans.Length; i++)
                 {
+                    if (verdicts[i].Accepted) continue;
                     token.ThrowIfCancellationRequested();
-                    results[i] = await RetryUnchangedChunkAsync(parts[i], language, settings, token).ConfigureAwait(false);
+                    var part = new ProtectedTranslationText(new[] { plans[i] });
+                    verdicts[i] = new Verdict(await RetrySingleAsync(part, settings, token, false).ConfigureAwait(false));
                 }
-            return Assemble(sources, results.Select(r => r!).ToList());
+            }
+            else
+            {
+                (response, prompt) = await RetryAsync(block, settings, token).ConfigureAwait(false);
+                verdicts = Evaluate(true);
+                if (!verdicts.Any(v => v.Accepted || v.Reason == Rejection.Echo) &&
+                    !SourceLanguageProtector.IsAutomatic(settings.SourceLanguage))
+                    return await FallbackAsync(plans, settings, token).ConfigureAwait(false);
+            }
+            return verdicts.Select(v => v.State).ToArray();
         }
 
-        private static string[]? Align(string[] sources, string output)
+        private async Task<ParagraphState[]> FallbackAsync(ParagraphPlan[] plans, TranslationSettings settings,
+            CancellationToken token)
         {
-            var values = ParagraphSeparators.Split(output);
-            if (values.Length != sources.Length) return null;
-            for (var i = 1; i < sources.Length; i += 2)
-                if (sources[i] != values[i]) return null;
-            return values;
-        }
-
-        private async Task<TranslationResult> TranslateMixedParagraphFallbackAsync(string[] sources,
-            TranslationSettings settings, TextGlossary glossary, CancellationToken token)
-        {
-            var results = new List<TranslationResult>();
-            for (var i = 0; i < sources.Length; i += 2)
+            var results = new List<ParagraphState>();
+            foreach (var plan in plans)
             {
                 token.ThrowIfCancellationRequested();
-                var original = sources[i];
-                var text = original.Trim();
-                TranslationResult result;
-                try { result = await TranslateChunkAsync(text, settings.SourceLanguage, settings, glossary, token).ConfigureAwait(false); }
+                var trimmed = plan.Trimmed();
+                ParagraphState result;
+                try { result = await TranslateSingleAsync(trimmed, settings, token).ConfigureAwait(false); }
                 catch (EmptyTranslationResponseException)
                 {
                     token.ThrowIfCancellationRequested();
-                    result = TranslationResult.Unchanged(text);
+                    result = trimmed.State(ParagraphKind.Failed, trimmed.Text);
                 }
-                var padded = original.Substring(0, original.Length - original.TrimStart().Length) +
-                    result.Text + original.Substring(original.TrimEnd().Length);
-                results.Add(new TranslationResult(padded, result.Changed, false, result.SkippedNoSource, result.NeedsReview,
-                    result.Changed ? 1 : 0, !result.Changed && result.NeedsReview ? 1 : 0, result.PromptEchoReviews));
+                results.Add(result.Pad(plan.Text, true));
             }
-            return Assemble(sources, results);
-        }
-
-        private async Task<ModelResponse> RetryAsync(ProtectedTranslationText part, string language,
-            TranslationSettings settings, CancellationToken token)
-        {
-            var prompt = GetPromptDescriptor(settings, language, part.HasProtectedSegments ? PromptMode.Protected :
-                PromptMode.Strict, part.Pairs);
-            var response = await SendTranslationRequestAsync(part.Text, prompt, settings, token, true).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-            if (!response.Truncated && part.HasProtectedSegments)
-            {
-                try
-                {
-                    response = new ModelResponse(part.RestoreProtectedText(response.Content, NeedsCjkLoanwordSpacing(settings)), false);
-                }
-                catch (ProtectedContentException)
-                {
-                    if (!IsPromptEcho(part.OriginalText, response.Content, settings))
-                        response = new ModelResponse("", true);
-                }
-            }
-            return response;
-        }
-
-        private async Task<TranslationResult> RetryUnchangedChunkAsync(ProtectedTranslationText part, string language,
-            TranslationSettings settings, CancellationToken token, bool firstEmpty = false)
-        {
-            var response = await RetryAsync(part, language, settings, token).ConfigureAwait(false);
-            if (firstEmpty && !response.Truncated && !part.HasProtectedSegments && part.Terms == null &&
-                string.IsNullOrWhiteSpace(response.Content)) throw new EmptyTranslationResponseException();
-            if (!response.Truncated && IsPromptEcho(part.OriginalText, response.Content, settings))
-                return TranslationResult.Unchanged(part.OriginalText, promptEchoReviews: 1);
-            return (response.Truncated ? null : ValidateCandidate(part, response.Content, settings)) ??
-                TranslationResult.Unchanged(part.OriginalText);
+            return results.ToArray();
         }
 
         private async Task<ModelResponse> SendTranslationRequestAsync(string text, PromptDescriptor prompt, TranslationSettings settings, CancellationToken token, bool expandedOutputBudget = false)
@@ -836,20 +650,9 @@ namespace OfficeTranslate.Core
         private static bool IsCjkTargetLanguage(string language) =>
             language == "简体中文" || language == "繁體中文" || language == "日语" || language == "韩语";
 
-        private static bool Equivalent(string source, string translated) =>
-            string.Equals(NormalizeForComparison(source), NormalizeForComparison(translated), StringComparison.Ordinal);
-
-        private static readonly Regex PromptInstructions = new Regex(
-            @"按目标语言自然调整语序|将输入翻译成[^。\r\n]{1,16}(?:。|$)|保留换行和编号、型号|型号、数字、单位、网址和代码|" +
-            @"类标记原样保留一次|不得跨段|逐项翻译表头|分隔符（如 ⟦OT_SEG_01⟧）|须原样保留一次，顺序不变|禁止合并、拆分、补充或提问|" +
-            @"不得原样返回输入或返回空内容|翻译韩语或日语时|英文词与相邻的拉丁字母|英文缩写或数字之间必须保留一个空格|不能直接粘连|" +
-            @"你是(?:一名|一个)?专业翻译|自动识别输入的源语言|将输入中的.{0,24}内容翻译成|将输入完整翻译成|" +
-            @"只输出(?:完整)?译文|仅(?:输出|返回)(?:完整)?译文|不附带原文或标题|保留换行(?:和编号|、编号)|" +
-            @"已经是其他语言的单词|数字、单位、网址和代码保持原样|译文正文必须使用|必须原样、按原顺序|" +
-            @"上一次结果没有完成翻译|不得原样返回输入|必须遵循以下术语表|不得返回空内容|" +
-            @"(?:不要|禁止|不得)(?:输出|添加|提供)(?:任何)?(?:解释|说明)|(?:只|仅)(?:输出|返回)翻译(?:结果|后的文本)|" +
-            @"\byou are (?:a |an )?(?:professional |expert )?translator\b|\b(?:only |just )?(?:return|output|provide) (?:only )?the (?:complete )?(?:translation|translated text)\b|" +
-            @"\b(?:do not|don't) (?:add|include|provide) (?:any )?(?:explanations?|commentary)\b",
+        private static readonly Regex ModelControl = new Regex(
+            @"(?:^|[。！？\r\n])\s*(?:逐项翻译表头|禁止合并、拆分、补充或提问|类标记原样保留一次|不得原样返回输入或返回空内容|" +
+            @"译文正文必须使用[^。]*|只输出完整译文(?:，不解释)?|不要输出任何解释|(?:only |just )?(?:return|output|provide) (?:only )?the (?:complete )?(?:translation|translated text))\s*[.。！]?\s*$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         private static readonly Regex TranslationRequest = new Regex(
@@ -861,94 +664,133 @@ namespace OfficeTranslate.Core
             @"翻[译譯]|译文|譯文|翻訳|번역|\btranslat\w*\b|\btradu\w*\b|übersetz",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-        private static readonly Regex TranslationLabel = new Regex(
-            @"(?:翻[译譯](?:结果|結果)?|[译譯]文|translation(?: result)?|translated text|翻訳結果|訳文|번역 결과|번역문)\s*[:：]\s*",
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
         private static readonly Regex SourcePreamble = new Regex(
             @"^\s*(?:(?<dialogue>用户提供的?原文[为是]|用戶提供的?原文[為是])|原文\s*[:：])\s*[:：]?\s*" +
             @"(?:“[^”]*”|「[^」]*」|""[^""]*"")?");
 
-        private static string StripTranslationPrefix(string source, string candidate)
+        private static string Unwrap(ParagraphPlan plan, string candidate, out int start, out int removed)
         {
             var preamble = SourcePreamble.Match(candidate);
-            if (preamble.Success && SourcePreamble.IsMatch(source)) return candidate;
-            var original = TranslationLabel.Match(source);
-            var keep = original.Success && original.Index == source.Length - source.TrimStart().Length;
-            var start = preamble.Length;
-            if (preamble.Success)
+            var offset = 0;
+            if (preamble.Success && !SourcePreamble.IsMatch(plan.Text))
             {
-                var quoted = source.Trim();
-                if (candidate.IndexOf(quoted, start, StringComparison.Ordinal) == start)
-                    start += quoted.Length;
+                offset = preamble.Length;
+                var original = plan.Text.Trim();
+                if (candidate.IndexOf(original, offset, StringComparison.Ordinal) == offset) offset += original.Length;
             }
-
-            var wrappers = 0;
-            string? innermost = null;
-            while (true)
+            var labels = ParagraphPlan.Labels(candidate, offset, out var bodyStart);
+            if (offset > 0 && labels.Count > 0) labels.RemoveAt(0);
+            else if (offset > 0 && preamble.Groups["dialogue"].Success)
             {
-                var label = TranslationLabel.Match(candidate, start);
-                if (!label.Success || !string.IsNullOrWhiteSpace(candidate.Substring(start, label.Index - start))) break;
-                wrappers++;
-                innermost = label.Value;
-                start = label.Index + label.Length;
+                start = removed = 0;
+                return "";
             }
-            if (preamble.Groups["dialogue"].Success && innermost == null) return string.Empty;
-            var body = innermost == null ? candidate : candidate.Substring(start).TrimEnd();
-            if (!keep) return body;
-            if (preamble.Success && wrappers == 1) innermost = null;
-            return (innermost ?? source.Substring(0, original.Index + original.Length)) + body;
+            else if (offset > 0) bodyStart = 0;
+            var keep = Math.Min(labels.Count, plan.LabelsAtStart.Count);
+            var prefix = string.Concat(plan.LabelsAtStart.Take(plan.LabelsAtStart.Count - keep)) +
+                string.Concat(labels.Skip(labels.Count - keep));
+            start = prefix.Length;
+            removed = bodyStart;
+            return prefix + candidate.Substring(bodyStart).TrimEnd();
         }
 
         private static readonly Regex StatusOnly = new Regex(
             @"^(?:(?:未翻译|尚未翻译|没有翻译|无法翻译|翻译失败|翻译完成|已翻译|好的|收到|ok|okay|done|yes|nottranslated|untranslated|translationfailed|translated|sorry))+$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-        private static TranslationResult? AcceptTranslation(string source, string candidate, TranslationSettings settings,
-            string sourceProse, string translatedProse)
-        {
-            if (ParagraphSeparators.IsMatch(candidate) || (candidate.Contains("⟦OT_SEG_") && !source.Contains("⟦OT_SEG_")))
-                return null;
-            var sourceBody = Regex.Replace(source, @"[\W_]+", "");
-            var outputBody = Regex.Replace(candidate, @"[\W_]+", "");
-            if (sourceBody.Length > 0 && outputBody.StartsWith(sourceBody, StringComparison.OrdinalIgnoreCase) &&
-                StatusOnly.IsMatch(outputBody.Substring(sourceBody.Length))) return null;
-            // A short term followed by a gloss can legitimately remain in the source language.
-            // Only this format can bypass the unchanged-text and target-script checks.
-            var term = source.Trim();
-            var output = candidate.Trim();
-            if (output.Length > term.Length && output.StartsWith(term, StringComparison.Ordinal) &&
-                !Regex.IsMatch(term, @"[\r\n。！？!?；;，,]|[.](?:\s|$)") &&
-                term.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length <= 3 &&
-                Regex.IsMatch(output.Substring(term.Length), @"^\s*(?:（[^（）\r\n]+）|\([^()\r\n]+\))$"))
-                return TranslationResult.Same(source, cacheable: true);
+        private enum Rejection { None, Empty, Structure, Echo, Header, Choices, Quota, Copy, Repetition }
 
-            if (Equivalent(source, candidate)) return null;
-            var label = TranslationLabel.Match(source);
-            if (label.Success && label.Index == source.Length - source.TrimStart().Length)
+        private readonly struct Verdict
+        {
+            internal Verdict(ParagraphState state, Rejection reason = Rejection.None)
             {
-                sourceProse = TranslationLabel.Replace(sourceProse, "", 1);
-                translatedProse = TranslationLabel.Replace(translatedProse, "", 1);
+                State = state;
+                Reason = reason;
             }
-            var before = Regex.Replace(sourceProse, @"[\W_]+", "");
-            var after = Regex.Replace(translatedProse, @"[\W_]+", "");
-            if (before.Length > 0 && (after.Length == 0 || before.Equals(after, StringComparison.OrdinalIgnoreCase)))
-                return null;
-            if (HasSuspiciousRepetition(candidate)) return null;
-            return TranslationResult.Translated(candidate, !IsCompleteTranslation(sourceProse, translatedProse, settings));
+            internal ParagraphState State { get; }
+            internal Rejection Reason { get; }
+            internal bool Accepted => State.Kind != ParagraphKind.Failed;
         }
 
-        private static bool IsPromptEcho(string source, string candidate, TranslationSettings settings)
+        private static Verdict Reject(ParagraphPlan plan, Rejection reason) =>
+            new Verdict(plan.State(ParagraphKind.Failed, plan.Text, echoes: reason == Rejection.Echo ? 1 : 0), reason);
+
+        private static bool Echo(string source, string candidate, TranslationSettings settings, PromptDescriptor prompt)
         {
-            // A document can itself contain a translation request or quote a prompt.
-            // Match instruction phrases, never isolated words such as "translate".
-            foreach (Match instruction in PromptInstructions.Matches(candidate))
-                if (source.IndexOf(instruction.Value, StringComparison.OrdinalIgnoreCase) < 0) return true;
-            if (TranslationRequest.IsMatch(candidate) && !TranslationTopic.IsMatch(source)) return true;
-            var custom = settings.CustomInstructions?.Trim() ?? string.Empty;
-            return custom.Length >= 12 &&
-                candidate.IndexOf(custom, StringComparison.OrdinalIgnoreCase) >= 0 &&
+            foreach (var clause in prompt.Clauses)
+                if (candidate.IndexOf(clause, StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    source.IndexOf(clause, StringComparison.OrdinalIgnoreCase) < 0) return true;
+            if (!TranslationTopic.IsMatch(source) && (ModelControl.IsMatch(candidate) || TranslationRequest.IsMatch(candidate))) return true;
+            var custom = settings.CustomInstructions?.Trim() ?? "";
+            return custom.Length >= 12 && candidate.IndexOf(custom, StringComparison.OrdinalIgnoreCase) >= 0 &&
                 source.IndexOf(custom, StringComparison.OrdinalIgnoreCase) < 0;
+        }
+
+        private static bool Choices(ParagraphPlan plan, string body)
+        {
+            if (!plan.Short || Regex.IsMatch(plan.Text, @"[/／→⇒]|->|=>")) return false;
+            var top = Regex.Replace(body, @"（[^（）]*）|\([^()]*\)|“[^”]*”|「[^」]*」|""[^""]*""", "");
+            return Regex.IsMatch(top, @"→|⇒|->|=>|／|(?<![A-Za-z0-9])/(?!$)|(?<!^)/(?![A-Za-z0-9])|(?:^|\s)[12][.、)]\s*.+[23][.、)]");
+        }
+
+        private static string Compact(string value) => Regex.Replace(value, @"[\W_]+", "");
+
+        private static bool IsCopy(string before, string after)
+        {
+            if (after.Length == 0 || StatusOnly.IsMatch(after)) return true;
+            if (before.Length == 0) return false;
+            for (var i = after.IndexOf(before, StringComparison.OrdinalIgnoreCase); i >= 0;
+                i = after.IndexOf(before, i + 1, StringComparison.OrdinalIgnoreCase))
+                if ((i == 0 || StatusOnly.IsMatch(after.Substring(0, i))) &&
+                    (i + before.Length == after.Length || StatusOnly.IsMatch(after.Substring(i + before.Length)))) return true;
+            return false;
+        }
+
+        private static Verdict Decide(ParagraphPlan plan, string raw, bool truncated, PromptDescriptor prompt,
+            TranslationSettings settings, bool header = false, ProtectedTranslationText? protection = null, int index = 0)
+        {
+            if (truncated) return Reject(plan, Rejection.Structure);
+            if (string.IsNullOrWhiteSpace(raw)) return Reject(plan, Rejection.Empty);
+            var source = plan.Text;
+            var restored = raw;
+            List<Anchor>? fixedSpans = null;
+            if (protection != null)
+            {
+                try { restored = protection.RestorePart(raw, index, NeedsCjkLoanwordSpacing(settings), out fixedSpans); }
+                catch (ProtectedContentException)
+                {
+                    return Reject(plan, Echo(source, raw, settings, prompt) ? Rejection.Echo : Rejection.Structure);
+                }
+            }
+            var leading = restored.Length - restored.TrimStart().Length;
+            var candidate = Unwrap(plan, restored.Trim(), out var start, out var removed);
+            if (Echo(source, candidate, settings, prompt)) return Reject(plan, Rejection.Echo);
+            if (candidate.Length <= start || ParagraphSeparators.IsMatch(candidate) ||
+                candidate.Contains("OT_SEG_") && !source.Contains("OT_SEG_")) return Reject(plan, Rejection.Structure);
+            if (header && Regex.IsMatch(candidate, "[?？]") && !Regex.IsMatch(source, "[?？]"))
+                return Reject(plan, Rejection.Header);
+            var bound = fixedSpans?.Select(a => a.Shift(0, start - leading - removed)).ToArray();
+            var allocation = Allocation.Match(plan, candidate, start, fixedSpans: bound);
+            if (allocation == null) return Reject(plan, Rejection.Quota);
+            var before = Allocation.Prose(source, plan.LabelsAtStart.Sum(s => s.Length), plan.Required);
+            var after = allocation.Body;
+            if (Choices(plan, after)) return Reject(plan, Rejection.Choices);
+            var term = source.Trim();
+            var output = allocation.Text.Trim();
+            var gloss = plan.Short && output.StartsWith(term, StringComparison.Ordinal) &&
+                Regex.IsMatch(output.Substring(term.Length), @"^\s*(?:（[^（）\r\n]+）|\([^()\r\n]+\))$");
+            var normal = output == term && plan.Required.Any(s => s.Kind == SpanKind.Technical) &&
+                !before.Any(char.IsLetter);
+            if ((gloss || normal) && !StatusOnly.IsMatch(Compact(after)) && !plan.Terms.Any())
+                return new Verdict(plan.State(ParagraphKind.ModelSame, source));
+            var sourceBody = Compact(before);
+            var translatedBody = Compact(after);
+            if (sourceBody.Length > 0 ? IsCopy(sourceBody, translatedBody) : StatusOnly.IsMatch(translatedBody))
+                return Reject(plan, Rejection.Copy);
+            if (output == term) return Reject(plan, Rejection.Copy);
+            if (HasSuspiciousRepetition(output)) return Reject(plan, Rejection.Repetition);
+            var kind = IsCompleteTranslation(before, after, settings) ? ParagraphKind.Clean : ParagraphKind.Warning;
+            return new Verdict(plan.State(kind, allocation.Text, allocation.Anchors));
         }
 
         private static bool IsCompleteTranslation(string source, string translated, TranslationSettings settings)
@@ -1046,56 +888,73 @@ namespace OfficeTranslate.Core
             return false;
         }
 
-        private static string NormalizeForComparison(string text) =>
-            (text ?? string.Empty).Trim().Replace("\r\n", "\n").Replace('\r', '\n');
-
         private static object[] Messages(string prompt, string text) => new object[] {
             new { role = "system", content = prompt }, new { role = "user", content = text }
         };
 
-        private static string PromptLanguage(TranslationSettings settings, string detected, string text) =>
-            SourceLanguageProtector.IsAutomatic(settings.SourceLanguage) && text.Length < 20 &&
-            Literals.Matches(text).Cast<Match>().Any(m => IsIdentifier(m.Value)) &&
-            text.Any(c => char.IsLetter(c) && !SourceLanguageProtector.IsLatin(c)) ? "" : detected;
-
         private static PromptDescriptor GetPromptDescriptor(TranslationSettings settings, string sourceLanguage, PromptMode mode,
             IEnumerable<(string Source, string Target)> pairs)
         {
-            var descriptorKey = string.Join("\u001F", mode, sourceLanguage, settings.SourceLanguage,
-                settings.TargetLanguage, settings.CustomInstructions);
-            var template = PromptDescriptors.GetOrAdd(descriptorKey, _ =>
+            var text = new StringBuilder();
+            var clauses = new List<string>();
+            void Issue(string clause, string punctuation = "。")
             {
-                var prompt = BuildPrompt(settings, sourceLanguage, mode == PromptMode.Protected);
-                if (mode == PromptMode.Context)
-                    prompt += "\n逐项翻译表头，分隔符（如 ⟦OT_SEG_01⟧）须原样保留一次，顺序不变。禁止合并、拆分、补充或提问。";
-                if (mode == PromptMode.Strict || mode == PromptMode.Protected)
-                    prompt += "\n上一次结果没有完成翻译。不得原样返回输入或返回空内容。";
-                return new PromptDescriptor(prompt, "ot-" + TranslationSessionCache.Hash(prompt));
-            });
+                clauses.Add(clause);
+                text.Append(clause).Append(punctuation);
+            }
+            Issue("你是专业翻译");
+            Issue(sourceLanguage.Length == 0 ? $"将输入翻译成{settings.TargetLanguage}" :
+                $"将输入中的{sourceLanguage}内容翻译成{settings.TargetLanguage}");
+            Issue("按目标语言自然调整语序", "，");
+            Issue("保留换行和编号", "、");
+            Issue("型号、数字、单位、网址和代码");
+            Issue("技术缩写和标识符保留完整拼写", "，");
+            Issue("不展开斜杠两侧的字母");
+            if (mode == PromptMode.Protected)
+            {
+                Issue("每个 ⟦OT_KEEP_0001⟧ 类标记原样保留一次", "，");
+                clauses.Add("类标记原样保留一次");
+                text.Append("不得跨段。");
+            }
+            Issue("只输出一个最合适的译文");
+            Issue("单词也只给译文", "，");
+            text.Append("不列备选，");
+            Issue("不附原词、箭头或释义");
+            if (NeedsCjkLoanwordSpacing(settings))
+            {
+                Issue("翻译韩语或日语时", "，");
+                Issue("如果术语表或语义要求输出英文词", "，");
+                Issue("英文词与相邻的拉丁字母", "、");
+                Issue("英文缩写或数字之间必须保留一个空格", "，");
+                text.Append("不能直接粘连。");
+            }
+            text.Append(settings.CustomInstructions);
+            if (mode == PromptMode.Context)
+            {
+                text.Append('\n');
+                Issue("逐项翻译表头", "，");
+                Issue("分隔符（如 ⟦OT_SEG_01⟧）", "");
+                Issue("须原样保留一次，顺序不变");
+                Issue("禁止合并、拆分、补充或提问");
+            }
+            if (mode == PromptMode.Strict || mode == PromptMode.Protected)
+            {
+                text.Append('\n');
+                Issue("上一次结果没有完成翻译");
+                Issue("不得原样返回输入或返回空内容");
+            }
             var terms = pairs.GroupBy(p => p.Source, StringComparer.OrdinalIgnoreCase)
                 .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(g => g.Key + " → " + g.First().Target).ToArray();
-            if (terms.Length == 0) return template;
-            var full = template.Text + "\n必须遵循以下术语表：\n" + string.Join("\n", terms);
-            return new PromptDescriptor(full, "ot-" + TranslationSessionCache.Hash(full));
-        }
-
-        private static string BuildPrompt(TranslationSettings s, string sourceLanguage, bool protectedPlaceholders)
-        {
-            var direction = sourceLanguage.Length == 0 ? $"将输入翻译成{s.TargetLanguage}。" :
-                $"将输入中的{sourceLanguage}内容翻译成{s.TargetLanguage}。";
-            var protection = protectedPlaceholders
-                ? "每个 ⟦OT_KEEP_0001⟧ 类标记原样保留一次，不得跨段。"
-                : "";
-            return "你是专业翻译。" + direction + "按目标语言自然调整语序，保留换行和编号、型号、数字、单位、网址和代码。" +
-                protection + "只输出完整译文，不解释，不附带原文或标题。" + CjkLoanwordSpacingInstruction(s) + s.CustomInstructions;
-        }
-
-        private static string CjkLoanwordSpacingInstruction(TranslationSettings settings)
-        {
-            return NeedsCjkLoanwordSpacing(settings)
-                ? "翻译韩语或日语时，如果术语表或语义要求输出英文词，英文词与相邻的拉丁字母、英文缩写或数字之间必须保留一个空格，不能直接粘连。"
-                : string.Empty;
+            if (terms.Length > 0)
+            {
+                text.Append('\n');
+                Issue("每处命中均逐字使用指定译名", "，");
+                text.Append("保留大小写。\n");
+                Issue("必须遵循以下术语表", "：\n");
+                text.Append(string.Join("\n", terms));
+            }
+            return new PromptDescriptor(text.ToString(), clauses.ToArray());
         }
 
         private static bool NeedsCjkLoanwordSpacing(TranslationSettings settings)
@@ -1131,86 +990,15 @@ namespace OfficeTranslate.Core
 
         internal static readonly Regex ParagraphSeparators = new Regex(@"(\r\n|[\r\n\v\f\u2028\u2029])");
 
-        private static bool HasLetters(string text)
-        {
-            if (string.IsNullOrEmpty(text)) return false;
-            for (var i = 0; i < text.Length; i++)
-                if (char.IsLetter(text, i)) return true;
-            return false;
-        }
-
-        // Keep adjacent prose together for context. A skipped paragraph and its
-        // surrounding separators must never be rewritten by the model.
-        private static IEnumerable<(string Text, string? SourceLanguage)> SplitTranslatableRuns(
-            string text, TranslationSettings settings, TextGlossary glossary)
-        {
-            var automatic = SourceLanguageProtector.IsAutomatic(settings.SourceLanguage);
-            var parts = ParagraphSeparators.Split(text);
-            var run = new StringBuilder();
-            string? runLanguage = null;
-            for (var i = 0; i < parts.Length; i += 2)
-            {
-                var paragraph = parts[i];
-                var language = automatic ? SourceLanguageProtector.DetectSourceLanguage(paragraph)
-                    : HasLetters(paragraph) ? settings.SourceLanguage : null;
-                var separate = language == null || glossary.TargetFor(paragraph.Trim()) != null ||
-                    IsIdentifier(paragraph) || paragraph.Length > settings.MaxCharactersPerChunk ||
-                    !automatic && !SourceLanguageProtector.ContainsSourceLetter(paragraph, settings.SourceLanguage);
-                if (run.Length > 0 && (separate || language != runLanguage ||
-                    run.Length + parts[i - 1].Length + paragraph.Length > settings.MaxCharactersPerChunk))
-                {
-                    yield return (run.ToString(), runLanguage);
-                    run.Clear();
-                }
-                if (i > 0 && run.Length == 0) yield return (parts[i - 1], null);
-                if (separate)
-                {
-                    yield return (paragraph, language);
-                    continue;
-                }
-                runLanguage = language;
-                if (run.Length > 0) run.Append(parts[i - 1]);
-                run.Append(paragraph);
-            }
-            if (run.Length > 0) yield return (run.ToString(), runLanguage);
-        }
-
-        private static IEnumerable<string> Split(string text, int max, TextGlossary glossary)
-        {
-            if (text.Length <= max)
-            {
-                yield return text;
-                yield break;
-            }
-            var boundaries = new HashSet<int>(StringInfo.ParseCombiningCharacters(text));
-            boundaries.Add(text.Length);
-            var terms = glossary.MatchTerms(text);
-            if (terms != null)
-                foreach (var term in terms)
-                    for (var i = 1; i < term.Value.Length; i++) boundaries.Remove(term.Key + i);
-            foreach (Match literal in Literals.Matches(text))
-                for (var i = 1; i < literal.Length; i++) boundaries.Remove(literal.Index + i);
-
-            var position = 0;
-            while (position < text.Length)
-            {
-                var end = Math.Min(position + max, text.Length);
-                if (end < text.Length)
-                {
-                    var breakAt = text.LastIndexOfAny(new[] { '。', '.', '！', '？' }, end - 1, end - position);
-                    if (breakAt >= position + max / 2) end = breakAt + 1;
-                    while (end > position && !boundaries.Contains(end)) end--;
-                    if (end == position)
-                        do { end++; } while (!boundaries.Contains(end));
-                }
-                yield return text.Substring(position, end - position);
-                position = end;
-            }
-        }
-
         private sealed class PromptDescriptor
         {
-            public PromptDescriptor(string text, string cacheKey) { Text = text; CacheKey = cacheKey; }
+            public PromptDescriptor(string text, string[] clauses)
+            {
+                Text = text;
+                CacheKey = "ot-" + TranslationSessionCache.Hash(text);
+                Clauses = clauses;
+            }
+            public string[] Clauses { get; }
             public string Text { get; }
             public string CacheKey { get; }
         }
