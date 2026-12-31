@@ -51,6 +51,7 @@ namespace OfficeTranslate.Tests
                             dynamic cell = ((dynamic)workbook!).Worksheets[1].Range["A1"];
                             Assert.AreEqual(bilingual ? source + Environment.NewLine + "开始" : "开始\n\n", (string)cell.Value2);
                             Assert.IsFalse((bool)cell.HasFormula);
+                            Assert.IsTrue((bool)cell.WrapText);
                         });
                     }
                     foreach (var translation in new[] { "=2+2", "+2+2", "-2+2", "@SUM(A1:A2)", "正常译文", "00123", "1/2", "'leading quote" })

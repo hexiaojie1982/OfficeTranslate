@@ -34,7 +34,7 @@ namespace OfficeTranslate.Core
             @"\G\s*(?:翻[译譯](?:结果|結果)?|[译譯]文|translation(?: result)?|translated text|翻訳結果|訳文|번역 결과|번역문)\s*[:：]\s*",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex Quantity = new Regex(
-            @"\G\d+(?:[.,]\d+)*(?:[ \t]?(?:mA|A|mV|V|kV|ms|s|Hz|kHz|MHz|GHz|kg|g|mm|cm|m|km|W|kW|GB|MB|°C|%)(?![A-Za-z0-9_]))?");
+            @"\G[+\-−±]?\d+(?:[.,/]\d+)*(?:[ \t]*(?:mA|A|mV|V|kV|ms|s|Hz|kHz|MHz|GHz|kg|g|mm|cm|m|km|W|kW|GB|MB|°C|%))?");
         private static readonly Regex Marker = new Regex(@"\G⟦OT_KEEP_\d+⟧");
         private static readonly Regex Technical = new Regex(@"^[A-Z]{1,4}(?:/[A-Z][A-Za-z0-9]*)+$");
         private static readonly Regex ShortWord = new Regex(@"[\r\n。！？!?；;，,]|[.](?:\s|$)");
@@ -51,15 +51,38 @@ namespace OfficeTranslate.Core
             return values;
         }
 
+        private static bool IsSign(char ch) => "+-−±".IndexOf(ch) >= 0;
         private static bool Word(char ch) => IsLatin(ch) || char.IsDigit(ch) || ch == '_' || IsCombiningMark(ch);
         private static bool Connected(string text, int index) =>
             index > 0 && index + 1 < text.Length && IsWordConnector(text[index]) &&
             Word(text[index - 1]) && Word(text[index + 1]);
 
-        internal static bool Whole(string text, int start, int length) => Edge(text, start, start + length);
+        internal static bool Whole(string text, int start, int length) =>
+            Edge(text, start, start + length) && ForeignEdges(text, start, start + length);
+
+        private static bool SameScript(char a, char b) =>
+            char.IsLetter(a) && char.IsLetter(b) &&
+            (IsHangul(a) && IsHangul(b) || IsHan(a) && IsHan(b) ||
+             IsCyrillic(a) && IsCyrillic(b) || IsArabic(a) && IsArabic(b) ||
+             (IsHiragana(a) || IsKatakana(a)) && (IsHiragana(b) || IsKatakana(b)));
+
+        private static bool ForeignEdges(string text, int start, int end)
+        {
+            bool Extended(int edge, int step)
+            {
+                var index = edge + step;
+                if (index < 0 || index >= text.Length) return false;
+                if (IsCombiningMark(text[index]) || SameScript(text[edge], text[index])) return true;
+                index += step;
+                return index >= 0 && index < text.Length && IsWordConnector(text[index - step]) &&
+                    SameScript(text[edge], text[index]);
+            }
+            return !Extended(start, -1) && !Extended(end - 1, 1);
+        }
 
         private static bool Edge(string text, int start, int end)
         {
+            if (start > 0 && char.IsDigit(text[start]) && IsSign(text[start - 1])) return false;
             if (Word(text[start]) && start > 0 && (Word(text[start - 1]) || Connected(text, start - 1))) return false;
             return !Word(text[end - 1]) || end == text.Length || !Word(text[end]) && !Connected(text, end);
         }
@@ -81,6 +104,26 @@ namespace OfficeTranslate.Core
                         continue;
                     }
                 }
+                if (char.IsDigit(ch) || IsSign(ch) && i < text.Length && char.IsDigit(text[i]))
+                {
+                    var number = Quantity.Match(text, start);
+                    var end = start + number.Length;
+                    if (Edge(text, start, end))
+                    {
+                        yield return new TextSpan(start, number.Value, SpanKind.Quantity);
+                        i = end;
+                        continue;
+                    }
+                    // A unit followed by another word component is part of the
+                    // extended spelling. Never emit the shorter quantity.
+                    if (number.Value.Any(char.IsWhiteSpace) || !char.IsDigit(ch))
+                    {
+                        while (end < text.Length && (Word(text[end]) || Connected(text, end))) end++;
+                        yield return new TextSpan(start, text.Substring(start, end - start), SpanKind.Quantity);
+                        i = end;
+                        continue;
+                    }
+                }
                 if (Word(ch))
                 {
                     while (i < text.Length && (Word(text[i]) || Connected(text, i))) i++;
@@ -88,36 +131,22 @@ namespace OfficeTranslate.Core
                     var latin = word.Any(IsLatin);
                     var foreign = !automatic && latin && !ContainsSourceLetter(word, language);
                     var kind = SpanKind.Body;
-                    if (char.IsDigit(ch))
-                    {
-                        var number = Quantity.Match(text, start);
-                        if (number.Success && start + number.Length >= i)
-                        {
-                            i = start + number.Length;
-                            word = number.Value;
-                            kind = SpanKind.Quantity;
-                        }
-                    }
-                    if (kind != SpanKind.Quantity)
-                    {
-                        if (latin && word.Any(char.IsDigit)) kind = SpanKind.Model;
-                        else if (Technical.IsMatch(word)) kind = SpanKind.Technical;
-                        else if (foreign) kind = SpanKind.Foreign;
-                    }
+                    if (word.Any(char.IsDigit)) kind = latin ? SpanKind.Model : SpanKind.Quantity;
+                    else if (Technical.IsMatch(word)) kind = SpanKind.Technical;
+                    else if (foreign) kind = SpanKind.Foreign;
                     yield return new TextSpan(start, word, kind);
                 }
                 else if (!automatic && char.IsLetter(ch) && !IsSourceLetter(ch, language))
                 {
-                    while (i < text.Length && !Word(text[i]) && (char.IsLetter(text[i]) && !IsSourceLetter(text[i], language) ||
-                        IsWordConnector(text[i]) && i + 1 < text.Length && char.IsLetter(text[i + 1]) &&
-                        !Word(text[i + 1]) && !IsSourceLetter(text[i + 1], language))) i++;
+                    while (i < text.Length && (SameScript(ch, text[i]) || IsCombiningMark(text[i]) ||
+                        IsWordConnector(text[i]) && i + 1 < text.Length && SameScript(ch, text[i + 1]))) i++;
                     yield return new TextSpan(start, text.Substring(start, i - start), SpanKind.Foreign);
                 }
             }
         }
 
         internal static TextSpan[] Scan(string text, int offset, TextSpan[] tokens, IEnumerable<string> names,
-            Func<string, string?> lookup, bool candidate = false)
+            Func<string, string?> lookup, ISet<string>? foreign = null)
         {
             var patterns = names.OrderByDescending(n => n.Length).ToLookup(n => char.ToUpperInvariant(n[0]));
             var spans = new List<TextSpan>();
@@ -130,12 +159,12 @@ namespace OfficeTranslate.Core
                 {
                     var end = pos + n.Length;
                     if (end > text.Length || string.Compare(text, pos, n, 0, n.Length, StringComparison.OrdinalIgnoreCase) != 0 ||
-                        !Edge(text, pos, end)) return false;
+                        !Edge(text, pos, end) || foreign != null && foreign.Contains(n) && !ForeignEdges(text, pos, end)) return false;
                     for (var j = index; j < tokens.Length && tokens[j].Start < end; j++)
                     {
                         var item = tokens[j];
                         if (!item.Required || item.Kind == SpanKind.Foreign && item.Start >= pos && item.End <= end) continue;
-                        if (item.Start < pos || item.End > end || !candidate &&
+                        if (item.Start < pos || item.End > end || foreign == null &&
                             (item.Kind == SpanKind.Quantity || item.Kind == SpanKind.Marker ||
                             item.Start != pos || item.End != end)) return false;
                     }
@@ -186,9 +215,6 @@ namespace OfficeTranslate.Core
             Boundaries = new HashSet<int>(StringInfo.ParseCombiningCharacters(text)) { text.Length };
             foreach (var span in tokens.Concat(Spans.Where(s => s.Kind != SpanKind.Body)))
             {
-                // A run of one repeated character is continuous body text.
-                // Explicit terms, quantities and identifiers still own their full range.
-                if (span.Kind == SpanKind.Body && span.Value.All(ch => ch == span.Value[0])) continue;
                 for (var i = span.Start + 1; i < span.End; i++) Boundaries.Remove(i);
             }
             if (!applicable || !text.Any(char.IsLetter))
@@ -198,6 +224,8 @@ namespace OfficeTranslate.Core
         private ParagraphPlan(ParagraphPlan parent, int start, int end)
         {
             Boundaries = parent.Boundaries;
+            StartsParagraph = start == 0;
+            EndsParagraph = end == parent.Text.Length;
             Number = parent.Number;
             Offset = start;
             Text = parent.Text.Substring(start, end - start);
@@ -218,6 +246,8 @@ namespace OfficeTranslate.Core
         internal string Text { get; }
         internal int Number { get; }
         internal int Offset { get; }
+        internal bool StartsParagraph { get; } = true;
+        internal bool EndsParagraph { get; } = true;
         internal string Separator { get; }
         internal string? Language { get; }
         internal string? Detected { get; }

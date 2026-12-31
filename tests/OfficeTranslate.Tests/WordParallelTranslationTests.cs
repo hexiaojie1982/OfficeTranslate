@@ -322,28 +322,36 @@ namespace OfficeTranslate.Tests
         [DataRow(true)]
         public async Task OversizeSingleBlock_ExistingClientSplitting_WholeBlockCommitOrFailure(bool failSecondChunk)
         {
+            await CheckLongBlock(new string('x', 1600), new[] { 1600 }, failSecondChunk);
+            await CheckLongBlock(string.Join(" ", Enumerable.Repeat(new string('x', 499), 3)) + " " + new string('x', 100),
+                new[] { 500, 500, 500, 100 }, failSecondChunk);
+        }
+
+        private static async Task CheckLongBlock(string source, int[] sizes, bool fail)
+        {
             using (var pump = OfficeUiDispatcherTests.StartPumpingSta())
-            using (var handler = new LongBlockHandler(failSecondChunk))
+            using (var handler = new LongBlockHandler(fail ? Math.Min(2, sizes.Length) : 0))
             using (var client = new TranslationClient(handler))
             {
                 var settings = new TranslationSettings { Provider = ProviderKind.OpenAiCompatible, BaseUrl = "https://fixture.invalid/v1",
                     Model = Guid.NewGuid().ToString(), SourceLanguage = "自动检测", TargetLanguage = "简体中文", MaxCharactersPerChunk = 500 };
                 var writes = new List<string>();
                 var summary = new TranslationTaskSummary(1);
-                await WordTextTranslation.RunAsync(new[] { new WordTextTarget(new string('x', 1600), writes.Add) },
+                await WordTextTranslation.RunAsync(new[] { new WordTextTarget(source, writes.Add) },
                     settings, summary, 0, (text, token) => client.TranslateDetailedAsync(text, settings, token),
                     CancellationToken.None, _ => { }, pump.Dispatcher, Format);
-                Assert.IsTrue(handler.Sizes.All(n => n <= 500));
-                if (failSecondChunk)
+                CollectionAssert.AreEqual(fail ? sizes.Take(2).ToArray() : sizes, handler.Sizes.ToArray());
+                if (sizes.Length > 1) Assert.IsTrue(handler.Sizes.All(n => n <= 500));
+                if (fail)
                 {
                     Assert.AreEqual(0, writes.Count, "A partial long-block response must never reach Word.");
                     Assert.AreEqual(1, summary.TextBlockFailures.Count); Assert.AreEqual(0, summary.Translated);
                 }
                 else
                 {
-                    CollectionAssert.AreEqual(new[] { 500, 500, 500, 100 }, handler.Sizes.ToArray());
+                    Assert.AreEqual(source.Length, handler.Sizes.Sum());
                     Assert.AreEqual(1, writes.Count); Assert.AreEqual(1, summary.Translated);
-                    Assert.AreEqual(string.Concat(Enumerable.Repeat(LongBlockHandler.Translation, 4)), writes.Single());
+                    Assert.AreEqual(string.Concat(Enumerable.Repeat(LongBlockHandler.Translation, sizes.Length)), writes.Single());
                 }
             }
         }
@@ -351,16 +359,16 @@ namespace OfficeTranslate.Tests
         private sealed class LongBlockHandler : HttpMessageHandler
         {
             public const string Translation = "这是一段用于验证超长文本完整翻译行为的中文结果。";
-            private readonly bool _fail;
+            private readonly int _fail;
             public readonly List<int> Sizes = new List<int>();
-            public LongBlockHandler(bool fail) => _fail = fail;
+            public LongBlockHandler(int fail) => _fail = fail;
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
             {
                 var json = new JavaScriptSerializer();
                 var payload = (Dictionary<string, object>)json.DeserializeObject(await request.Content!.ReadAsStringAsync());
                 var messages = (object[])payload["messages"];
                 Sizes.Add(((string)((Dictionary<string, object>)messages[1])["content"]).Length);
-                if (_fail && Sizes.Count >= 2) return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                if (Sizes.Count == _fail) return new HttpResponseMessage(HttpStatusCode.BadRequest)
                     { Content = new StringContent("fixture rejected second chunk") };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json.Serialize(new {
                     choices = new[] { new { message = new { content = Translation }, finish_reason = "stop" } }

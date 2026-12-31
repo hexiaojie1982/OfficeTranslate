@@ -132,8 +132,8 @@ namespace OfficeTranslate.Tests
                 if (c.MethodName == "get_Runs")
                 {
                     var first = (int)c.Args[0] == 1;
-                    var start = first ? 0 : 5;
-                    var length = first ? 5 : buffer.Text.Length - 5;
+                    var start = first ? 0 : Math.Min(5, buffer.Text.Length);
+                    var length = first ? Math.Min(5, buffer.Text.Length) : buffer.Text.Length - start;
                     return Child(c, run => run.MethodName == "get_Text" ? buffer.Text.Substring(start, length) :
                         run.MethodName == "get_Font" ? Font(run, buffer, start, length, false) : Unexpected(run));
                 }
@@ -146,6 +146,8 @@ namespace OfficeTranslate.Tests
                 if (c.MethodName == "get_HasTable") return EnumValue(c, "msoFalse");
                 if (c.MethodName == "get_HasTextFrame") return EnumValue(c, "msoTrue");
                 if (c.MethodName == "get_AlternativeText") return "";
+                if (c.MethodName == "get_Tags") return Child(c, tag => tag.MethodName == "get_Item" &&
+                    (string)tag.Args[0] == "OfficeTranslateOCR" ? "" : Unexpected(tag));
                 if (c.MethodName == "get_TextFrame" || c.MethodName == "get_TextFrame2")
                     return Child(c, frame => frame.MethodName == "get_HasText" ? EnumValue(frame, "msoTrue") :
                         frame.MethodName == "get_TextRange" ? ShapeRange(frame, buffer) : Unexpected(frame));
@@ -266,6 +268,81 @@ namespace OfficeTranslate.Tests
             {
                 Writes++;
                 Text = text;
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("W/Bond", "W/Bond → 湿键合 / 金线键合", null, null)]
+        [DataRow("W/Bond", "W/Bond → 湿键合 / 金线键合", "⟦OT_KEEP_0001⟧", "")]
+        [DataRow("예상", "①预计 ②预期", null, null)]
+        [DataRow("예상", "①预计 ②预期", "预计", "预计")]
+        [DataRow("예상", "预计、预期、预估", null, null)]
+        [DataRow("예상", "预计、预期、预估", "预计", "预计")]
+        [DataRow("Start lamp.\r\r", "开灯。", null, "开灯。\r\r")]
+        [DataRow("Start lamp.\r\r\r", "开灯。", null, "开灯。\r\r\r")]
+        [DataRow("Start lamp.\r\n\r\n", "开灯。", null, "开灯。\r\n\r\n")]
+        [DataRow("W/Bond\rW/Bond", "W/Bond（金线键合）\rW/Bond（金线键合）", null, "")]
+        [DataRow("The lamp is ready.\rThe fan is ready.", "丢失段界",
+            "灯已就绪。⟦OT_KEEP_0001⟧按目标语言自然调整语序", "灯已就绪。\rThe fan is ready.")]
+        public async Task AuditPowerPoint(string source, string first, string? retry, string? replacement)
+        {
+            using var pump = OfficeUiDispatcherTests.StartPumpingSta();
+            var ui = pump.Dispatcher;
+            var office = new Host("PowerPoint", ui);
+            var settings = PromptEchoTests.Settings();
+            if (source == "예상") settings.SourceLanguage = "韩语";
+            if (source.StartsWith("Start")) settings.SourceLanguage = "英语";
+            var handler = new PromptEchoTests.Handler();
+            handler.Reply = _ => handler.Inputs.Count % 2 == 1 ? first : retry ?? first;
+            using var client = new TranslationClient(handler);
+            var partial = source.StartsWith("The lamp");
+            var writes = !string.IsNullOrEmpty(replacement);
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                var bilingual = settings.BilingualMode = pass == 2;
+                var buffer = new Buffer(source, bilingual ? 16711680 : 255, bilingual ? 255 : 16711680);
+                var summary = new TranslationTaskSummary(1);
+                var targets = await ui.InvokeAsync(() => office.PowerPointTargets("range", buffer));
+                var method = Service("PowerPoint").GetMethod("TranslateTargetsAsync", Private)!;
+                await (Task)method.Invoke(null, new object[] { targets, client, settings, CancellationToken.None,
+                    new Action<string>(_ => { }), ui, summary })!;
+                var prefix = bilingual && writes ? source + "\r" : "";
+                var body = bilingual && partial ? "灯已就绪。" : bilingual && writes ? replacement!.TrimEnd('\r', '\n') : replacement;
+                Assert.AreEqual(writes ? prefix + body : source, buffer.Text);
+                Assert.AreEqual(writes ? 1 : 0, buffer.Writes);
+                Assert.AreEqual(bilingual && !partial && replacement != null ? 1 : 0, summary.CacheHits);
+                Assert.AreEqual(partial || replacement == null ? 1 : 0, summary.NeedsReview);
+                Assert.AreEqual(partial ? 1 : 0, summary.PromptEchoReviews);
+                Assert.AreEqual(partial ? 1 : 0, summary.TextPartiallyTranslated);
+                Assert.AreEqual(writes && (!bilingual || partial) ? 1 : 0, summary.Translated);
+                Assert.AreEqual((partial || replacement == null ? pass : 1) * (retry != null || replacement == null ? 2 : 1),
+                    handler.Inputs.Count);
+                Assert.AreEqual(source.TrimEnd('\r', '\n'), handler.Inputs[0]);
+                if (partial) Assert.AreEqual("The lamp is ready.⟦OT_KEEP_0001⟧The fan is ready.", handler.Inputs.Last());
+                var ranges = new List<(int, int, int)>();
+                if (writes && source.Length > 5)
+                {
+                    if (bilingual)
+                    {
+                        ranges.Add((0, 5, buffer.First));
+                        ranges.Add((5, source.Length, buffer.Last));
+                    }
+                    const int split = 1;
+                    ranges.Add((prefix.Length, prefix.Length + split, buffer.First));
+                    if (body!.Length > split) ranges.Add((prefix.Length + split, prefix.Length + body.Length, buffer.Last));
+                }
+                CollectionAssert.AreEqual(ranges, buffer.Applied);
+                Assert.AreEqual(5 * ranges.Count, buffer.Properties.Count);
+                foreach (var (start, end, color) in ranges)
+                {
+                    var primary = color == 255;
+                    CollectionAssert.AreEqual(new (string, object)[] {
+                        ("Name", primary ? "Arial" : "Calibri"), ("Size", primary ? 12f : 18f),
+                        ("Bold", office.OfficeEnum("Bold", primary ? -1 : 0)),
+                        ("Italic", office.OfficeEnum("Italic", primary ? 0 : -1)),
+                        ("UnderlineStyle", office.OfficeEnum("UnderlineStyle", primary ? 1 : 0))
+                    }, buffer.Properties.Where(p => p.Start == start && p.End == end).Select(p => (p.Name, p.Value)).ToArray());
+                }
             }
         }
 

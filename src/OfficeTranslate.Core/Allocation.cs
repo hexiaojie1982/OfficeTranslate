@@ -28,58 +28,84 @@ namespace OfficeTranslate.Core
             return result.Append(text, start, text.Length - start).ToString();
         }
 
-        // A slash joining two configured terms licenses their two target spans,
-        // even when the combined spelling looks like a single Latin token.
         private static TextSpan[] Occurrences(ParagraphPlan plan, string text, int start)
         {
             var required = plan.Required.ToArray();
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var joined = new Dictionary<string, TextSpan[]>(StringComparer.Ordinal);
+            var foreign = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var span in required)
             {
                 names.Add(span.Target);
                 if (span.Kind == SpanKind.Term) names.Add(span.Value);
+                if (span.Kind == SpanKind.Foreign) foreign.Add(span.Value);
             }
+
+            // Only a separator between independent source terms licenses
+            // splitting a compound candidate. A complete spelling wins first.
+            var separators = 0;
             for (var i = 1; i < required.Length; i++)
             {
                 var left = required[i - 1];
                 var right = required[i];
-                if (left.Kind != SpanKind.Term || right.Kind != SpanKind.Term || right.Start != left.End + 1 ||
-                    plan.Text[left.End] != '/') continue;
-                var pair = left.Target + "/" + right.Target;
-                if (names.Contains(pair)) continue;
-                joined[pair] = new[] { new TextSpan(0, left.Target, SpanKind.Term),
-                    new TextSpan(left.Target.Length + 1, right.Target, SpanKind.Term) };
-                names.Add(pair);
+                if (left.Kind == SpanKind.Term && right.Kind == SpanKind.Term &&
+                    plan.Text.Substring(left.End, right.Start - left.End).Trim() == "/") separators++;
             }
-            return ParagraphPlan.Scan(text, start, ParagraphPlan.Tokens(text, start, "").ToArray(), names, _ => null, true)
-                .SelectMany(s => joined.TryGetValue(s.Value, out var pair) ?
-                    pair.Select(item => item.Shift(s.Start)) : new[] { s }).ToArray();
+            var tokens = ParagraphPlan.Tokens(text, start, "").ToArray();
+            var spans = ParagraphPlan.Scan(text, start, tokens, names, _ => null, foreign);
+            if (separators == 0) return spans;
+            var output = spans.ToList();
+            foreach (var token in tokens)
+            {
+                if (!token.Value.Contains("/") || output.Any(s => s.Start < token.End && s.End > token.Start &&
+                    (s.Start != token.Start || s.End != token.End || names.Contains(s.Value)))) continue;
+                var parts = token.Value.Split('/');
+                if (parts.Length - 1 > separators || !parts.All(names.Contains)) continue;
+                output.RemoveAll(s => s.Start == token.Start);
+                var offset = token.Start;
+                foreach (var part in parts)
+                {
+                    output.Add(new TextSpan(offset, part, SpanKind.Term));
+                    offset += part.Length + 1;
+                }
+                separators -= parts.Length - 1;
+            }
+            return output.OrderBy(s => s.Start).ToArray();
         }
 
         internal static Allocation? Match(ParagraphPlan plan, string text, int start, bool correct = true, IReadOnlyList<Anchor>? fixedSpans = null)
         {
             var source = plan.Required.ToArray();
-            var output = Occurrences(plan, text, start);
+            var all = Occurrences(plan, text, start);
+            var output = all;
             if (source.Length != output.Length) return null;
+            var anchors = new List<Anchor>();
             if (fixedSpans != null)
             {
+                var inputs = source.ToDictionary(s => s.Start);
                 var positions = output.ToDictionary(s => s.Start);
                 foreach (var anchor in fixedSpans)
-                    if (!positions.TryGetValue(anchor.TargetStart, out var span) || span.Value.Length != anchor.TargetLength ||
-                        plan.Text.Substring(anchor.Start, anchor.Length) != span.Value) return null;
+                {
+                    if (!inputs.TryGetValue(anchor.Start, out var input) || input.Value.Length != anchor.Length ||
+                        !positions.TryGetValue(anchor.TargetStart, out var span) || span.Value.Length != anchor.TargetLength ||
+                        input.Target != span.Value) return null;
+                    inputs.Remove(anchor.Start);
+                    positions.Remove(anchor.TargetStart);
+                    anchors.Add(anchor);
+                }
+                source = inputs.Values.ToArray();
+                output = positions.Values.ToArray();
             }
             var required = source.GroupBy(s => s.Target).ToDictionary(g => g.Key, g => g.ToArray());
             var groups = output.GroupBy(s => s.Value).ToDictionary(g => g.Key, g => g.ToArray());
             if (required.All(g => groups.TryGetValue(g.Key, out var values) && values.Length == g.Value.Length))
             {
-                var anchors = required.Where(g => g.Value.Length == 1).Select(g =>
+                anchors.AddRange(required.Where(g => g.Value.Length == 1).Select(g =>
                 {
                     var input = g.Value[0];
                     var target = groups[g.Key][0];
                     return new Anchor(input.Start, input.Value.Length, target.Start, target.Value.Length);
-                }).ToArray();
-                return new Allocation(text, Prose(text, start, output), anchors);
+                }));
+                return new Allocation(text, Prose(text, start, all), anchors.ToArray());
             }
             if (!correct) return null;
 
@@ -98,7 +124,6 @@ namespace OfficeTranslate.Core
                     var count = group.Value.Length;
                     var direct = quota.TryGetValue(group.Key, out var available) && available >= count;
                     var replacement = originals.TryGetValue(group.Key, out var terms) && terms.Length >= count &&
-                        (fixedSpans == null || !fixedSpans.Any(a => group.Value.Any(s => s.Start == a.TargetStart))) &&
                         quota[terms[0].Target] >= count && terms[0].Target != group.Key;
                     if (direct && replacement) continue;
                     if (!direct && !replacement) return null;

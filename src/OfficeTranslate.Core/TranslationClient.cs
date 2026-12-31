@@ -664,6 +664,10 @@ namespace OfficeTranslate.Core
             @"翻[译譯]|译文|譯文|翻訳|번역|\btranslat\w*\b|\btradu\w*\b|übersetz",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+        private static readonly Regex TranslatorRole = new Regex(
+            @"\b(?:translator|interpreter|traduct\w*|übersetzer\w*)\b|翻[译譯](?:员|員|家|者|师|師)|专业翻译|專業翻譯|翻訳者|번역가",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
         private static readonly Regex SourcePreamble = new Regex(
             @"^\s*(?:(?<dialogue>用户提供的?原文[为是]|用戶提供的?原文[為是])|原文\s*[:：])\s*[:：]?\s*" +
             @"(?:“[^”]*”|「[^」]*」|""[^""]*"")?");
@@ -689,6 +693,8 @@ namespace OfficeTranslate.Core
             var keep = Math.Min(labels.Count, plan.LabelsAtStart.Count);
             var prefix = string.Concat(plan.LabelsAtStart.Take(plan.LabelsAtStart.Count - keep)) +
                 string.Concat(labels.Skip(labels.Count - keep));
+            if (plan.LabelsAtStart.Count > 0)
+                prefix = plan.Text.Substring(0, plan.Text.Length - plan.Text.TrimStart().Length) + prefix.TrimStart();
             start = prefix.Length;
             removed = bodyStart;
             return prefix + candidate.Substring(bodyStart).TrimEnd();
@@ -719,18 +725,49 @@ namespace OfficeTranslate.Core
         {
             foreach (var clause in prompt.Clauses)
                 if (candidate.IndexOf(clause, StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    source.IndexOf(clause, StringComparison.OrdinalIgnoreCase) < 0) return true;
+                    source.IndexOf(clause, StringComparison.OrdinalIgnoreCase) < 0 &&
+                    !(clause == prompt.Role && TranslatorRole.IsMatch(source))) return true;
             if (!TranslationTopic.IsMatch(source) && (ModelControl.IsMatch(candidate) || TranslationRequest.IsMatch(candidate))) return true;
             var custom = settings.CustomInstructions?.Trim() ?? "";
             return custom.Length >= 12 && candidate.IndexOf(custom, StringComparison.OrdinalIgnoreCase) >= 0 &&
                 source.IndexOf(custom, StringComparison.OrdinalIgnoreCase) < 0;
         }
 
-        private static bool Choices(ParagraphPlan plan, string body)
+        private static string TopLevel(string text)
         {
-            if (!plan.Short || Regex.IsMatch(plan.Text, @"[/／→⇒]|->|=>")) return false;
-            var top = Regex.Replace(body, @"（[^（）]*）|\([^()]*\)|“[^”]*”|「[^」]*」|""[^""]*""", "");
-            return Regex.IsMatch(top, @"→|⇒|->|=>|／|(?<![A-Za-z0-9])/(?!$)|(?<!^)/(?![A-Za-z0-9])|(?:^|\s)[12][.、)]\s*.+[23][.、)]");
+            const string opening = "（(“「『【[‘《";
+            const string closing = "）)”」』】]’》";
+            var stack = new Stack<char>();
+            var visible = new StringBuilder();
+            foreach (var ch in text)
+            {
+                if (stack.Count > 0 && stack.Peek() == ch) stack.Pop();
+                else if (ch == '"') stack.Push(ch);
+                else if (opening.IndexOf(ch) >= 0) stack.Push(closing[opening.IndexOf(ch)]);
+                else if (stack.Count == 0) visible.Append(ch);
+            }
+            return stack.Count == 0 ? visible.ToString() : text;
+        }
+
+        private static readonly Regex[] ChoiceSeparators =
+        {
+            new Regex(@"→|⇒|⟶|⟹|➜|->|=>"),
+            new Regex(@"[/／]"),
+            new Regex(@"、")
+        };
+
+        private static readonly Regex ChoiceNumbers = new Regex(
+            @"[①-⑳❶-❿㊱-㊿]|(?:^|\s)[0-9Ａ-Ｚa-zA-Z]+[.、)）]\s*(?=\S)");
+
+        private static bool Choices(ParagraphPlan plan, string before, string after)
+        {
+            if (!plan.Short) return false;
+            var source = TopLevel(before);
+            var top = TopLevel(after);
+            foreach (var separator in ChoiceSeparators)
+                if (separator.Matches(top).Count > separator.Matches(source).Count) return true;
+            var numbered = ChoiceNumbers.Matches(top).Count;
+            return numbered >= 2 && numbered > ChoiceNumbers.Matches(source).Count;
         }
 
         private static string Compact(string value) => Regex.Replace(value, @"[\W_]+", "");
@@ -764,6 +801,16 @@ namespace OfficeTranslate.Core
             }
             var leading = restored.Length - restored.TrimStart().Length;
             var candidate = Unwrap(plan, restored.Trim(), out var start, out var removed);
+            var padding = source.Length - source.TrimStart().Length;
+            // The separator space after a stripped label belongs to the wrapper.
+            // A fragment's interior seam is not a paragraph edge.
+            if (plan.StartsParagraph && padding > 0 && plan.LabelsAtStart.Count == 0 &&
+                (removed == 0 || leading > 0 || !char.IsWhiteSpace(restored[leading + removed - 1])))
+            {
+                candidate = source.Substring(0, padding) + candidate;
+                start += padding;
+            }
+            if (plan.EndsParagraph) candidate += source.Substring(source.TrimEnd().Length);
             if (Echo(source, candidate, settings, prompt)) return Reject(plan, Rejection.Echo);
             if (candidate.Length <= start || ParagraphSeparators.IsMatch(candidate) ||
                 candidate.Contains("OT_SEG_") && !source.Contains("OT_SEG_")) return Reject(plan, Rejection.Structure);
@@ -774,11 +821,14 @@ namespace OfficeTranslate.Core
             if (allocation == null) return Reject(plan, Rejection.Quota);
             var before = Allocation.Prose(source, plan.LabelsAtStart.Sum(s => s.Length), plan.Required);
             var after = allocation.Body;
-            if (Choices(plan, after)) return Reject(plan, Rejection.Choices);
+            if (Choices(plan, before, after)) return Reject(plan, Rejection.Choices);
             var term = source.Trim();
             var output = allocation.Text.Trim();
-            var gloss = plan.Short && output.StartsWith(term, StringComparison.Ordinal) &&
-                Regex.IsMatch(output.Substring(term.Length), @"^\s*(?:（[^（）\r\n]+）|\([^()\r\n]+\))$");
+            var suffix = output.StartsWith(term, StringComparison.Ordinal) ? output.Substring(term.Length) : "";
+            var note = Compact(suffix);
+            if (StatusOnly.IsMatch(note)) return Reject(plan, Rejection.Copy);
+            var gloss = plan.Short && note.Length > 0 &&
+                Regex.IsMatch(suffix, @"^\s*(?:（[^（）\r\n]+）|\([^()\r\n]+\))$");
             var normal = output == term && plan.Required.Any(s => s.Kind == SpanKind.Technical) &&
                 !before.Any(char.IsLetter);
             if ((gloss || normal) && !StatusOnly.IsMatch(Compact(after)) && !plan.Terms.Any())
@@ -902,7 +952,8 @@ namespace OfficeTranslate.Core
                 clauses.Add(clause);
                 text.Append(clause).Append(punctuation);
             }
-            Issue("你是专业翻译");
+            const string role = "你是专业翻译";
+            Issue(role);
             Issue(sourceLanguage.Length == 0 ? $"将输入翻译成{settings.TargetLanguage}" :
                 $"将输入中的{sourceLanguage}内容翻译成{settings.TargetLanguage}");
             Issue("按目标语言自然调整语序", "，");
@@ -954,7 +1005,7 @@ namespace OfficeTranslate.Core
                 Issue("必须遵循以下术语表", "：\n");
                 text.Append(string.Join("\n", terms));
             }
-            return new PromptDescriptor(text.ToString(), clauses.ToArray());
+            return new PromptDescriptor(text.ToString(), clauses.ToArray(), role);
         }
 
         private static bool NeedsCjkLoanwordSpacing(TranslationSettings settings)
@@ -992,13 +1043,15 @@ namespace OfficeTranslate.Core
 
         private sealed class PromptDescriptor
         {
-            public PromptDescriptor(string text, string[] clauses)
+            public PromptDescriptor(string text, string[] clauses, string role)
             {
                 Text = text;
                 CacheKey = "ot-" + TranslationSessionCache.Hash(text);
                 Clauses = clauses;
+                Role = role;
             }
             public string[] Clauses { get; }
+            public string Role { get; }
             public string Text { get; }
             public string CacheKey { get; }
         }

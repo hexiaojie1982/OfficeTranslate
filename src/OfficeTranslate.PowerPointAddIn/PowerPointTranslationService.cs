@@ -642,8 +642,7 @@ namespace OfficeTranslate.PowerPointAddIn
         private static void AddShape(PowerPoint.Shape shape, List<Target> result, bool includeOcrOverlays = false)
         {
             // Explicit shape selection can translate OCR text; slide/presentation scans still skip it.
-            if (!includeOcrOverlays)
-                try { var tag = shape.Tags["OfficeTranslateOCR"]; if (!string.IsNullOrEmpty(tag)) return; } catch (COMException) { }
+            if (!includeOcrOverlays && IsOcrOverlay(shape)) return;
             if (shape.Type == Office.MsoShapeType.msoGroup)
             {
                 dynamic groupItems = shape.GroupItems;
@@ -672,7 +671,20 @@ namespace OfficeTranslate.PowerPointAddIn
                 return;
             }
             if (shape.HasTextFrame == Office.MsoTriState.msoTrue && shape.TextFrame.HasText == Office.MsoTriState.msoTrue)
-                AddRange(shape.TextFrame2.TextRange, result);
+            {
+                var range = shape.TextFrame2.TextRange;
+                // Generated OCR text frames have a host terminator. A selected
+                // range, ordinary frame or table cell owns all its paragraphs.
+                var text = range.Text ?? string.Empty;
+                if (includeOcrOverlays && IsOcrOverlay(shape)) text = text.TrimEnd('\r', '\n');
+                if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(range, text));
+            }
+        }
+
+        private static bool IsOcrOverlay(PowerPoint.Shape shape)
+        {
+            try { return !string.IsNullOrEmpty(shape.Tags["OfficeTranslateOCR"]); }
+            catch (COMException) { return false; }
         }
 
         private static object? HeaderRegion(PowerPoint.Shape shape)
@@ -683,7 +695,7 @@ namespace OfficeTranslate.PowerPointAddIn
 
         private static void AddRange(Office.TextRange2 range, List<Target> result, HeaderPosition header = default)
         {
-            var text = range.Text?.TrimEnd('\r', '\n') ?? string.Empty;
+            var text = range.Text ?? string.Empty;
             if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(range, text) { Header = header });
         }
 
@@ -701,7 +713,7 @@ namespace OfficeTranslate.PowerPointAddIn
             public void Write(TranslationResult result, bool bilingual)
             {
                 if (!result.Changed) return;
-                var translated = (bilingual ? result.BilingualText : result.Text).TrimEnd('\r', '\n');
+                var translated = bilingual ? result.BilingualText : result.Text;
                 var prefix = bilingual ? Text + "\r" : "";
                 _range.Text = prefix + translated;
                 Content.Apply(result, translated.Length, prefix.Length);

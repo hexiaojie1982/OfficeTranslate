@@ -1,4 +1,5 @@
 using System.Linq;
+using System.Collections.Generic;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using OfficeTranslate.Core;
 
@@ -165,6 +166,9 @@ namespace OfficeTranslate.Tests
             Assert.AreEqual(plan.Text.Length, position);
             var candidate = Allocation.Match(plan, "请检查F/Chip和Module，完整及部件，12.5 V。", 0)!;
             Assert.AreEqual(5, candidate.Anchors.Length);
+            CollectionAssert.AreEqual(new[] { (13, 1, 20, 2), (15, 7, 17, 2), (23, 2, 10, 6),
+                (27, 6, 23, 6), (34, 6, 3, 6) }, candidate.Anchors.OrderBy(a => a.Start)
+                .Select(a => (a.Start, a.Length, a.TargetStart, a.TargetLength)).ToArray());
             var occupied = new bool[candidate.Text.Length];
             foreach (var anchor in candidate.Anchors)
             {
@@ -213,13 +217,56 @@ namespace OfficeTranslate.Tests
             Assert.AreEqual(source.Length, position);
         }
 
+        [DataTestMethod]
+        [DataRow("“（⟦OT_KEEP_0001⟧⟦OT_KEEP_0002⟧）”")]
+        [DataRow("“（［ＯＴ＿ＫＥＥＰ＿０００１］[OT_KEEP_0002]）”")]
+        public void AuditAdjacentMarkers(string raw)
+        {
+            var part = SourceLanguageProtector.Protect("Check F/Chip and W/Bond.", "英语");
+            Assert.AreEqual("“（F/Chip W/Bond）”", part.RestorePart(raw, 0, true, out var spans));
+            CollectionAssert.AreEqual(new[] { (6, 6, 2, 6), (17, 6, 9, 6) },
+                spans.Select(a => (a.Start, a.Length, a.TargetStart, a.TargetLength)).ToArray());
+        }
+
+        [DataTestMethod]
+        [DataRow("모듈/모바일", "Mobile/Module", 7, 0, -1)]
+        [DataRow("모듈/모바일/회로", "Module/Mobile/Circuit", 0, 7, 14)]
+        [DataRow("모듈/모바일/회로", "Circuit/Module/Mobile", 8, 15, 0)]
+        public void AuditSlashIntervals(string source, string target, int module, int mobile, int circuit)
+        {
+            var plan = new ParagraphPlan(source, "韩语", new TextGlossary("모듈=Module\n모바일=Mobile\n회로=Circuit"));
+            var expected = new List<(int, int, int, int)> { (0, 2, module, 6), (3, 3, mobile, 6) };
+            if (circuit >= 0) expected.Add((7, 2, circuit, 7));
+            var result = Allocation.Match(plan, target, 0)!;
+            CollectionAssert.AreEqual(expected, result.Anchors.OrderBy(a => a.Start)
+                .Select(a => (a.Start, a.Length, a.TargetStart, a.TargetLength)).ToArray());
+            Assert.IsNull(Allocation.Match(plan, target + "/Module", 0));
+            Assert.IsNull(Allocation.Match(plan, target.Replace("Module", "module"), 0));
+            Assert.IsNull(Allocation.Match(plan, target.Replace("Module", "Module-X"), 0));
+        }
+
+        [DataTestMethod]
+        [DataRow("Set -12 V.", 4, "-12 V", "设为-12 V。", 2)]
+        [DataRow("Use 12  V.", 4, "12  V", "请使用12  V。", 3)]
+        [DataRow("Use 12\tV.", 4, "12\tV", "请使用12\tV。", 3)]
+        [DataRow("Use 3/4.", 4, "3/4", "请使用3/4。", 3)]
+        public void AuditQuantityIntervals(string source, int start, string value, string candidate, int target)
+        {
+            var plan = new ParagraphPlan(source, "英语", new TextGlossary(""));
+            var span = plan.Required.Single();
+            Assert.AreEqual((start, value, SpanKind.Quantity), (span.Start, span.Value, span.Kind));
+            var anchor = Allocation.Match(plan, candidate, 0)!.Anchors.Single();
+            Assert.AreEqual((start, value.Length, target, value.Length),
+                (anchor.Start, anchor.Length, anchor.TargetStart, anchor.TargetLength));
+        }
+
         [TestMethod]
         public void RepeatedBodyAndExplicitTermRespectDifferentBoundaries()
         {
             var repeated = new string('z', 1201);
             var prose = new ParagraphPlan(repeated, "", new TextGlossary(""));
             var term = new ParagraphPlan(repeated, "", new TextGlossary(repeated + "=标签"));
-            CollectionAssert.AreEqual(new[] { 500, 500, 201 }, prose.Split(500).Select(piece => piece.Text.Length).ToArray());
+            CollectionAssert.AreEqual(new[] { 1201 }, prose.Split(500).Select(piece => piece.Text.Length).ToArray());
             Assert.AreEqual(repeated, term.Split(500).Single().Text);
         }
     }

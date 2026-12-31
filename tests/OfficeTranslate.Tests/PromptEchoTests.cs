@@ -1110,6 +1110,239 @@ namespace OfficeTranslate.Tests
         }
 
         [DataTestMethod]
+        [DataRow("Set -12 V.", "设为12 V。")]
+        [DataRow("Use 12 V.", "请使用12 V-X。")]
+        [DataRow("Use the lamp.", "请使用灯，电流为3/4。")]
+        [DataRow("Set +12 V.", "设为-12 V。")]
+        [DataRow("Set −12 V.", "设为-12 V。")]
+        [DataRow("Set 12 V.", "设为+12 V。")]
+        [DataRow("Use 12 V.", "请使用12 V_X。")]
+        [DataRow("Use 12 V.", "请使用12 V/X。")]
+        [DataRow("Use 12 V.", "请使用12 V.X。")]
+        [DataRow("Use 12 V.", "请使用12 Vx。")]
+        [DataRow("Use 12 V.", "请使用12 V2。")]
+        [DataRow("Use 12 V.", "请使用12 v。")]
+        [DataRow("Use 12 V.", "请使用12 V́。")]
+        [DataRow("Use 12 V.", "请使用12 V/m。")]
+        [DataRow("Use 12 V.", "请使用12 V-3。")]
+        [DataRow("Use 12 V.", "请使用12 VＡ。")]
+        [DataRow("Use 12 V.", "请使用12 V + 3/4。")]
+        [DataRow("Use 12 V.", "请使用12 V和12 V。")]
+        [DataRow("Use 12 V.", "请使用12 V和3-4。")]
+        [DataRow("Use 12 V.", "请使用12 V和3_4。")]
+        [DataRow("Use 12 V.", "请使用12 V和3:4。")]
+        [DataRow("Use 12  V.", "请使用12 V。")]
+        [DataRow("Use 12\tV.", "请使用12 V。")]
+        [DataRow("Use 12 V.", "请使用12 X-V。")]
+        [DataRow("Use 3/4.", "请使用3。")]
+        [DataRow("W/Bond", "W/Bond → 湿键合 / 金线键合", "自动检测")]
+        [DataRow("예상", "①预计 ②预期", "韩语")]
+        [DataRow("예상", "预计、预期、预估", "韩语")]
+        [DataRow("Inspect 한국 today.", "今天检查대한국。")]
+        [DataRow("Inspect 한국 today.", "今天检查한국대。")]
+        [DataRow("Inspect 한국 today.", "坏", "英语", "今天检查대⟦OT_KEEP_0001⟧。")]
+        [DataRow("Inspect 한국 today.", "坏", "英语", "今天检查⟦OT_KEEP_0001⟧-대。")]
+        [DataRow("Inspect 한국 today.", "坏", "英语", "今天检查대/⟦OT_KEEP_0001⟧。")]
+        [DataRow("Inspect 한국 today.", "今天检查대-한국。")]
+        [DataRow("Inspect 한국 today.", "今天检查한국/대。")]
+        [DataRow("Inspect 한국 today.", "今天检查한국́。")]
+        [DataRow("Lamp", "Lamp（未翻译）")]
+        [DataRow("Lamp", "Lamp（未翻译）", "英语", "Lamp（未翻译）")]
+        [DataRow("Lamp", "Lamp（未翻译）", "英语", "未翻译：Lamp")]
+        [DataRow("Lamp", "Lamp (OK)")]
+        [DataRow("Lamp", "Lamp（未翻译） OK")]
+        [DataRow("Lamp", "Lamp（翻译失败）")]
+        [DataRow("Lamp", "Lamp（未翻译）。")]
+        [DataRow("Lamp", "Lamp（未翻译）！")]
+        [DataRow("Lamp", "Lamp（未翻译） / Lamp")]
+        [DataRow("Lamp", "Lamp（未翻译） （OK）")]
+        [DataRow("Lamp", "Lamp（未翻译） （未翻译）")]
+        [DataRow("预计", "预计 → 预期", "简体中文")]
+        [DataRow("예상", "①预计②预期", "韩语")]
+        [DataRow("예상", "预计（说明）/预期", "韩语")]
+        [DataRow("예상", "预计、预期", "韩语")]
+        [DataRow("W/Bond", "W/Bond / 金线键合", "自动检测")]
+        [DataRow("W/Bond", "W/Bond → 金线键合", "自动检测")]
+        [DataRow("W/Bond", "W/Bond（未翻译）","自动检测")]
+        [DataRow("Use the lamp.", "你是专业翻译。", "英语", null, 1)]
+        public async Task AuditRejects(string source, string first, string language = "英语", string? retry = null, int echoes = 0)
+        {
+            var settings = Settings();
+            settings.SourceLanguage = language;
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count % 2 == 1 ? first : retry ?? first;
+            using var client = new TranslationClient(handler);
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                Assert.AreEqual(ParagraphKind.Failed, result.Paragraphs.Single().Kind);
+                Assert.AreEqual(source, result.Text);
+                Assert.AreEqual("", result.BilingualText);
+                Assert.IsTrue(result.NeedsReview);
+                Assert.IsFalse(result.Changed || result.Partial || result.FromCache);
+                Assert.AreEqual(echoes, result.PromptEchoReviews);
+                Assert.AreEqual(2 * pass, handler.Inputs.Count);
+                Assert.AreEqual(source, handler.Inputs[2 * pass - 2]);
+                if (source.Contains("한국")) Assert.AreEqual("Inspect ⟦OT_KEEP_0001⟧ today.", handler.Inputs.Last());
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("You are a professional translator.", "你是专业翻译。")]
+        [DataRow("  Open the lamp.  ", "  打开灯。  ")]
+        [DataRow("Check F/Chip.", "请检查（F/Chip）。", "请检查（⟦OT_KEEP_0001⟧）。")]
+        [DataRow("Check F/Chip.", "请检查（F/Chip）。", "请检查（[OT_KEEP_0001]）。")]
+        [DataRow("  Check F/Chip.\t", "  请检查（F/Chip）。\t", "请检查（⟦OT_KEEP_0001⟧）。")]
+        [DataRow("Check F/Chip.", "请检查“（F/Chip）”。", "请检查“（⟦OT_KEEP_0001⟧）”。")]
+        [DataRow("모듈/모바일", "Mobile/Module")]
+        [DataRow("모듈/모바일/회로", "Module/Mobile/Circuit")]
+        [DataRow("모듈/모바일/회로", "Circuit/Module/Mobile")]
+        [DataRow("모듈/모바일/회로", "Circuit/Mobile/Module")]
+        [DataRow("모듈/모바일/회로", "Mobile/Circuit/Module")]
+        [DataRow("모듈/모바일/회로", "Mobile/Module/Circuit")]
+        [DataRow("모듈/모바일/회로", "Module/Circuit/Mobile")]
+        [DataRow("모듈/모바일/회로/모듈", "Mobile/Module/Circuit/Module")]
+        [DataRow("Set -12 V.", "设为-12 V。")]
+        [DataRow("Set -12 V.", "设为-12 V。", "设为-12 V。")]
+        [DataRow("Use 12 V.", "请使用12 V。", "请使用12 V。")]
+        [DataRow("Set +12  V.", "设为+12  V。")]
+        [DataRow("Use 12\tV.", "请使用12\tV。")]
+        [DataRow("Use 3/4.", "请使用3/4。")]
+        [DataRow("Use 12 V.", "请使用12 V。")]
+        [DataRow("  Open the lamp.  ", "  打开灯。  ", "打开灯。")]
+        [DataRow("  Open the lamp.  ", "  打开灯。  ", "译文：打开灯。")]
+        [DataRow("The prompt says “You are a professional translator.”", "提示写着“你是专业翻译。”")]
+        [DataRow("Check F/Chip.", "请检查（F/Chip）。")]
+        [DataRow("Inspect 한국 today.", "今天检查한국。")]
+        [DataRow("Check F/Chip.", "请检查（F/Chip）。", "请检查（［ＯＴ＿ＫＥＥＰ＿０００１］）。")]
+        [DataRow("Inspect 한국 today.", "今天检查한국。", "今天检查⟦OT_KEEP_0001⟧。")]
+        public async Task AuditAccepts(string source, string expected, string? retry = null)
+        {
+            var settings = Settings();
+            settings.SourceLanguage = source.StartsWith("모") ? "韩语" : "英语";
+            settings.Glossary = "모듈=Module\n모바일=Mobile\n회로=Circuit";
+            var handler = new Handler();
+            var first = source.Contains("F/Chip") || source.Contains("한국") ? "坏" : source;
+            handler.Reply = _ => retry == null ? expected : handler.Inputs.Count == 1 ? first : retry;
+            using var client = new TranslationClient(handler);
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                Assert.AreEqual(expected, result.Text);
+                Assert.AreEqual(expected, result.BilingualText);
+                Assert.AreEqual(ParagraphKind.Clean, result.Paragraphs.Single().Kind);
+                Assert.IsTrue(result.Changed);
+                Assert.IsFalse(result.NeedsReview || result.Partial);
+                Assert.AreEqual(0, result.PromptEchoReviews);
+                Assert.AreEqual(pass == 2, result.FromCache);
+                Assert.AreEqual(retry == null ? 1 : 2, handler.Inputs.Count);
+                Assert.AreEqual(source, handler.Inputs[0]);
+                if (retry != null && source.Contains("F/Chip"))
+                {
+                    Assert.AreEqual(source.Replace("F/Chip", "⟦OT_KEEP_0001⟧"), handler.Inputs[1]);
+                    var anchor = result.Paragraphs[0].Anchors.Single();
+                    Assert.AreEqual((source.IndexOf("F/Chip", StringComparison.Ordinal), 6, expected.IndexOf("F/Chip", StringComparison.Ordinal), 6),
+                        (anchor.Start, anchor.Length, anchor.TargetStart, anchor.TargetLength));
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("X电压升高。", false)]
+        [DataRow("2电压升高。", false)]
+        [DataRow("/X电压升高。", false)]
+        [DataRow("_X电压升高。", false)]
+        [DataRow(".X电压升高。", false)]
+        [DataRow("-X电压升高。", false)]
+        [DataRow("，电压升高。", true)]
+        public async Task AuditChunkJoin(string suffix, bool valid)
+        {
+            var prefix = "Please " + string.Concat(Enumerable.Repeat("ab", 243)) + "z AA-17";
+            const string tail = " volts rise.";
+            const string translated = "请在启动设备之前仔细检查型号AA-17";
+            var settings = Settings();
+            settings.SourceLanguage = "英语";
+            settings.MaxCharactersPerChunk = 500;
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count % (suffix[0] == '2' ? 3 : 2) == 1 ? translated : suffix;
+            using var client = new TranslationClient(handler);
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                var result = await client.TranslateDetailedAsync(prefix + tail, settings, CancellationToken.None);
+                Assert.AreEqual(valid ? ParagraphKind.Clean : ParagraphKind.Failed, result.Paragraphs.Single().Kind);
+                Assert.AreEqual(valid ? translated + suffix : prefix + tail, result.Text);
+                Assert.AreEqual(valid ? translated + suffix : "", result.BilingualText);
+                Assert.AreEqual(valid, result.Changed);
+                Assert.AreEqual(!valid, result.NeedsReview);
+                Assert.AreEqual(valid && pass == 2, result.FromCache);
+                Assert.AreEqual(valid ? 2 : pass * (suffix[0] == '2' ? 3 : 2), handler.Inputs.Count);
+                CollectionAssert.AreEqual(new[] { prefix, tail }, handler.Inputs.Take(2).ToArray());
+            }
+        }
+
+        [TestMethod]
+        public async Task AuditMixedQuantity()
+        {
+            var settings = Settings();
+            settings.SourceLanguage = "英语";
+            var handler = new Handler { Reply = _ => "启动灯。\r请检查风扇，电流为3/4。" };
+            using var client = new TranslationClient(handler);
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                var result = await client.TranslateDetailedAsync("Start the lamp.\rCheck the fan.", settings, CancellationToken.None);
+                CollectionAssert.AreEqual(new[] { ParagraphKind.Clean, ParagraphKind.Failed },
+                    result.Paragraphs.Select(p => p.Kind).ToArray());
+                Assert.AreEqual("启动灯。\rCheck the fan.", result.Text);
+                Assert.AreEqual("启动灯。", result.BilingualText);
+                Assert.IsTrue(result.Partial && result.Changed && result.NeedsReview);
+                Assert.IsFalse(result.FromCache);
+                Assert.AreEqual(pass * 2, handler.Inputs.Count);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("Compare API and ⟦OT_KEEP_0001⟧.", 16, 8)]
+        [DataRow("Compare ⟦OT_KEEP_0001⟧ and API.", 8, 16)]
+        public async Task AuditIdentity(string reply, int literal, int term)
+        {
+            const string source = "对照API和接口";
+            var settings = Settings();
+            settings.SourceLanguage = "简体中文";
+            settings.TargetLanguage = "英语";
+            settings.Glossary = "接口=API";
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count == 1 ? "Compare API." : reply;
+            using var client = new TranslationClient(handler);
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                var formatted = new FormattedText(source);
+                var calls = new List<(int,int,int)>();
+                foreach (var end in new[] { 2, 5, 6, 8 })
+                    formatted.AddRun(end, (start, length) => calls.Add((start, length, end + pass * 10)));
+                var result = await formatted.TranslateAsync((text, token) => client.TranslateDetailedAsync(text, settings, token), CancellationToken.None);
+                Assert.AreEqual("Compare API and API.", result.Text);
+                Assert.AreEqual(ParagraphKind.Clean, result.Paragraphs.Single().Kind);
+                Assert.AreEqual(pass == 2, result.FromCache);
+                CollectionAssert.AreEqual(new[] { source, "对照⟦OT_KEEP_0001⟧和接口" }, handler.Inputs);
+                CollectionAssert.AreEqual(new[] { (2, 3, literal, 3), (6, 2, term, 3) },
+                    result.Paragraphs[0].Anchors.OrderBy(a => a.Start).Select(a =>
+                        (a.Start, a.Length, a.TargetStart, a.TargetLength)).ToArray());
+                var offset = pass == 1 ? 0 : 9;
+                formatted.Apply(result, 20, offset);
+                if (offset > 0)
+                {
+                    CollectionAssert.AreEqual(new[] { (0, 2, 22), (2, 3, 25), (5, 1, 26), (6, 2, 28) },
+                        calls.Take(4).ToArray());
+                    calls.RemoveRange(0, 4);
+                }
+                CollectionAssert.AreEqual(new[] { (offset, 8, 2 + pass * 10),
+                    (offset + 8, 3, (literal == 8 ? 5 : 8) + pass * 10), (offset + 11, 1, 2 + pass * 10),
+                    (offset + 12, 4, 6 + pass * 10), (offset + 16, 3, (literal == 16 ? 5 : 8) + pass * 10),
+                    (offset + 19, 1, 6 + pass * 10) }, calls);
+            }
+        }
+
+        [DataTestMethod]
         [DataRow("18-01", "Check A and QX-17-A.", "A=部件", "请检查 部件 和 QX-17-A。", null, "请检查 部件 和 QX-17-A。")]
         [DataRow("18-01", "Check A and QX-17-A.", "A=部件", "请检查 部件 和 QX-17-部件。", "请检查 部件 和 QX-17-部件。", null)]
         [DataRow("18-01", "Check A and QX-17-A.", "A=部件", "检查部件和QX-17-A、QX-17-A。", "检查部件和qx-17-a。", null)]
@@ -1191,7 +1424,8 @@ namespace OfficeTranslate.Tests
                     Assert.AreEqual(0, result.FallbackReviewParagraphs + result.FallbackTranslatedParagraphs);
                     Assert.AreEqual(source, result.Paragraphs[0].Source);
                     Assert.AreEqual(expected ?? source, result.Paragraphs[0].Text);
-                    if (id == "18-02") Assert.AreEqual(0, result.Paragraphs[0].Anchors.Count);
+                    if (id == "18-02")
+                        Assert.AreEqual(changed && retry != null ? 2 : 0, result.Paragraphs[0].Anchors.Count);
                     var rounds = expected == null ? pass : 1;
                     CollectionAssert.AreEqual(Enumerable.Range(0, rounds).SelectMany(_ =>
                         requests == 1 ? new[] { source } : new[] { source, second }).ToArray(), handler.Inputs);
