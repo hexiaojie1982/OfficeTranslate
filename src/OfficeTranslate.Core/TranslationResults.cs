@@ -58,29 +58,6 @@ namespace OfficeTranslate.Core
                 Anchors.Select(a => a.Shift(offset, offset)).ToArray(), Echoes, fallback);
         }
 
-        internal static ParagraphState Merge(ParagraphPlan plan, List<ParagraphState> pieces)
-        {
-            if (pieces.Any(p => p.Kind == ParagraphKind.Failed))
-                return plan.State(ParagraphKind.Failed, plan.Text, echoes: pieces.Sum(p => p.Echoes));
-            var anchors = new List<Anchor>();
-            var source = 0;
-            var target = 0;
-            foreach (var piece in pieces)
-            {
-                anchors.AddRange(piece.Anchors.Select(a => a.Shift(source, target)));
-                source += piece.Source.Length;
-                target += piece.Text.Length;
-            }
-            // A fragment boundary can disappear in the translation. Validate
-            // against the original paragraph before exposing any writable state.
-            var text = string.Concat(pieces.Select(p => p.Text));
-            var allocation = Allocation.Match(plan, text, plan.LabelsAtStart.Sum(s => s.Length), false, anchors);
-            if (allocation == null) return plan.State(ParagraphKind.Failed, plan.Text);
-            var kind = pieces.Any(p => p.Review) ? ParagraphKind.Warning :
-                pieces.Any(p => p.Writable) ? ParagraphKind.Clean :
-                pieces.Any(p => p.Kind == ParagraphKind.ModelSame) ? ParagraphKind.ModelSame : ParagraphKind.LocalSame;
-            return plan.State(kind, text, allocation.Anchors);
-        }
     }
 
     public sealed class TranslationResult

@@ -40,36 +40,69 @@ namespace OfficeTranslate.Core
                 if (span.Kind == SpanKind.Foreign) foreign.Add(span.Value);
             }
 
-            // Only a separator between independent source terms licenses
-            // splitting a compound candidate. A complete spelling wins first.
             var separators = 0;
             for (var i = 1; i < required.Length; i++)
             {
                 var left = required[i - 1];
                 var right = required[i];
-                if (left.Kind == SpanKind.Term && right.Kind == SpanKind.Term &&
-                    plan.Text.Substring(left.End, right.Start - left.End).Trim() == "/") separators++;
+                if (plan.Text.Substring(left.End, right.Start - left.End).Trim() == "/") separators++;
             }
             var tokens = ParagraphPlan.Tokens(text, start, "").ToArray();
             var spans = ParagraphPlan.Scan(text, start, tokens, names, _ => null, foreign);
             if (separators == 0) return spans;
             var output = spans.ToList();
+            var quotas = required.GroupBy(s => s.Target).ToDictionary(g => g.Key, g => g.Count());
+            foreach (var span in spans)
+                if (quotas.ContainsKey(span.Value)) quotas[span.Value]--;
+
             foreach (var token in tokens)
             {
-                if (!token.Value.Contains("/") || output.Any(s => s.Start < token.End && s.End > token.Start &&
-                    (s.Start != token.Start || s.End != token.End || names.Contains(s.Value)))) continue;
-                var parts = token.Value.Split('/');
-                if (parts.Length - 1 > separators || !parts.All(names.Contains)) continue;
+                if (!token.Value.Contains("/") || names.Contains(token.Value) ||
+                    output.Any(s => s.Start < token.End && s.End > token.Start &&
+                        (s.Start != token.Start || s.End != token.End))) continue;
+                var available = names.Where(name => !quotas.TryGetValue(name, out var count) || count > 0).ToArray();
+                var parts = SplitList(token, available, separators);
+                if (parts == null || parts.GroupBy(s => s.Value).Any(g =>
+                    quotas.TryGetValue(g.Key, out var count) && count < g.Count())) continue;
                 output.RemoveAll(s => s.Start == token.Start);
-                var offset = token.Start;
+                output.AddRange(parts);
                 foreach (var part in parts)
-                {
-                    output.Add(new TextSpan(offset, part, SpanKind.Term));
-                    offset += part.Length + 1;
-                }
-                separators -= parts.Length - 1;
+                    if (quotas.ContainsKey(part.Value)) quotas[part.Value]--;
+                separators -= parts.Count - 1;
             }
             return output.OrderBy(s => s.Start).ToArray();
+        }
+
+        // A slash inside a complete spelling is part of that item. Find a
+        // unique path between separators without enumerating permutations.
+        private static List<TextSpan>? SplitList(TextSpan token, IEnumerable<string> names, int separators)
+        {
+            var text = token.Value;
+            var paths = new int[text.Length + 1];
+            var ends = new int[text.Length];
+            paths[text.Length] = 1;
+            for (var i = text.Length - 1; i >= 0; i--)
+            {
+                if (i != 0 && text[i - 1] != '/') continue;
+                foreach (var name in names)
+                {
+                    var end = i + name.Length;
+                    if (end > text.Length || end < text.Length && text[end] != '/' ||
+                        string.Compare(text, i, name, 0, name.Length, StringComparison.OrdinalIgnoreCase) != 0) continue;
+                    var next = end == text.Length ? end : end + 1;
+                    if (next == text.Length && end != text.Length || paths[next] == 0) continue;
+                    ends[i] = end;
+                    paths[i] = Math.Min(2, paths[i] + paths[next]);
+                }
+            }
+            if (paths[0] != 1) return null;
+            var parts = new List<TextSpan>();
+            for (var i = 0; i < text.Length; i = ends[i] + 1)
+            {
+                if (parts.Count > separators) return null;
+                parts.Add(new TextSpan(token.Start + i, text.Substring(i, ends[i] - i), SpanKind.Term));
+            }
+            return parts;
         }
 
         internal static Allocation? Match(ParagraphPlan plan, string text, int start, bool correct = true, IReadOnlyList<Anchor>? fixedSpans = null)
@@ -78,6 +111,15 @@ namespace OfficeTranslate.Core
             var all = Occurrences(plan, text, start);
             var output = all;
             if (source.Length != output.Length) return null;
+            // The slash between list items may be spaced. Count only the
+            // separators outside complete spellings, including dangling ones.
+            var body = Prose(text, start, all);
+            if (body.Contains("/") && plan.Text.Contains("/"))
+            {
+                var original = Prose(plan.Text, plan.LabelsAtStart.Sum(s => s.Length), source);
+                if (original.Contains("/") && !original.Any(char.IsLetterOrDigit) &&
+                    body.Count(ch => ch == '/') > original.Count(ch => ch == '/')) return null;
+            }
             var anchors = new List<Anchor>();
             if (fixedSpans != null)
             {
@@ -105,7 +147,7 @@ namespace OfficeTranslate.Core
                     var target = groups[g.Key][0];
                     return new Anchor(input.Start, input.Value.Length, target.Start, target.Value.Length);
                 }));
-                return new Allocation(text, Prose(text, start, all), anchors.ToArray());
+                return new Allocation(text, body, anchors.ToArray());
             }
             if (!correct) return null;
 
@@ -115,7 +157,7 @@ namespace OfficeTranslate.Core
             var originals = source.Where(s => s.Kind == SpanKind.Term)
                 .GroupBy(s => s.Value, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.OrdinalIgnoreCase);
-            var edits = new List<(TextSpan Span, string Target)>();
+            var edits = new List<(TextSpan Span, string Target, TextSpan? Source)>();
             while (groups.Count > 0)
             {
                 var progress = false;
@@ -132,7 +174,8 @@ namespace OfficeTranslate.Core
                     if (!direct)
                     {
                         originals[group.Key] = terms!.Skip(count).ToArray();
-                        edits.AddRange(group.Value.Select(s => (s, target)));
+                        var unique = terms.Length == 1 ? terms[0] : null;
+                        edits.AddRange(group.Value.Select(s => (s, target, unique)));
                     }
                     groups.Remove(group.Key);
                     progress = true;
@@ -143,8 +186,21 @@ namespace OfficeTranslate.Core
             var builder = new StringBuilder(text);
             foreach (var edit in edits.OrderByDescending(e => e.Span.Start))
                 builder.Remove(edit.Span.Start, edit.Span.Value.Length).Insert(edit.Span.Start, edit.Target);
-            var moved = fixedSpans?.Select(a => a.Shift(0, edits.Where(e => e.Span.Start < a.TargetStart)
-                .Sum(e => e.Target.Length - e.Span.Value.Length))).ToArray();
+            // Keep the origin of each uniquely identified edit through the
+            // second pass, including earlier edits that changed the offsets.
+            var moved = new List<Anchor>();
+            var pending = new Queue<Anchor>(anchors.OrderBy(a => a.TargetStart));
+            var delta = 0;
+            foreach (var edit in edits.OrderBy(e => e.Span.Start))
+            {
+                while (pending.Count > 0 && pending.Peek().TargetStart < edit.Span.Start)
+                    moved.Add(pending.Dequeue().Shift(0, delta));
+                if (edit.Source != null)
+                    moved.Add(new Anchor(edit.Source.Start, edit.Source.Value.Length,
+                        edit.Span.Start + delta, edit.Target.Length));
+                delta += edit.Target.Length - edit.Span.Value.Length;
+            }
+            while (pending.Count > 0) moved.Add(pending.Dequeue().Shift(0, delta));
             return Match(plan, builder.ToString(), start, false, moved);
         }
     }

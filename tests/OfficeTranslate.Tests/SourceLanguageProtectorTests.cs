@@ -250,6 +250,10 @@ namespace OfficeTranslate.Tests
         [DataRow("Use 12  V.", 4, "12  V", "请使用12  V。", 3)]
         [DataRow("Use 12\tV.", 4, "12\tV", "请使用12\tV。", 3)]
         [DataRow("Use 3/4.", 4, "3/4", "请使用3/4。", 3)]
+        [DataRow("Set - 12 V.", 4, "- 12 V", "设为- 12 V。", 2)]
+        [DataRow("Set -12\u00A0V.", 4, "-12\u00A0V", "设为-12\u00A0V。", 2)]
+        [DataRow("Set 12%.", 4, "12%", "设为12%。", 2)]
+        [DataRow("Check 3 motors.", 6, "3", "检查3台电机。", 2)]
         public void AuditQuantityIntervals(string source, int start, string value, string candidate, int target)
         {
             var plan = new ParagraphPlan(source, "英语", new TextGlossary(""));

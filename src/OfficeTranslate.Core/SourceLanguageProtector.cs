@@ -87,7 +87,7 @@ namespace OfficeTranslate.Core
                 {
                     if (_owners[i] != -1) continue;
                     var segment = _segments[i];
-                    raw = NormalizeTokenVariant(raw, segment.Key);
+                    if (!TryNormalize(raw, segment.Key, out raw)) return null;
                     var position = raw.IndexOf(segment.Key, StringComparison.Ordinal);
                     if (position <= previous || raw.IndexOf(segment.Key, position + segment.Key.Length, StringComparison.Ordinal) >= 0)
                         return null;
@@ -107,7 +107,8 @@ namespace OfficeTranslate.Core
             var restored = raw;
             var segments = _segments.Where((_, i) => _owners[i] == owner).ToArray();
             foreach (var segment in segments)
-                restored = NormalizeTokenVariant(restored, segment.Key);
+                if (!TryNormalize(restored, segment.Key, out restored))
+                    throw new ProtectedContentException("翻译模型返回了不匹配的保护标记定界符。");
             EnsureNoUnknownTokenFragments(restored, owner, segments);
             var ordered = segments.Select(s => (Segment: s, Index: restored.IndexOf(s.Key, StringComparison.Ordinal)))
                 .OrderBy(x => x.Index);
@@ -151,29 +152,37 @@ namespace OfficeTranslate.Core
                 (value >= '\uFF21' && value <= '\uFF5A');
         }
 
-        private static string NormalizeTokenVariant(string text, string canonicalToken)
+        private enum MarkerKind { Canonical, Compatible, Broken }
+
+        private static (int Start, int Length, MarkerKind Kind) ParseMarker(Match match, string canonical)
         {
-            var numberMatch = Regex.Match(canonicalToken, @"\d+");
-            if (!numberMatch.Success) return text;
-            var sequence = int.Parse(numberMatch.Value);
+            if (match.Value == canonical) return (match.Index, match.Length, MarkerKind.Canonical);
+            const string opening = "⟦[［(（【<＜{｛";
+            const string closing = "⟧]］)）】>＞}｝";
+            var left = match.Groups["left"].Value;
+            var right = match.Groups["right"].Value;
+            var pair = left.Length == 0 ? -1 : opening.IndexOf(left[0]);
+            var valid = pair >= 0 && right.Length > 0 && pair == closing.IndexOf(right[right.Length - 1]);
+            return (match.Index, match.Length, valid ? MarkerKind.Compatible : MarkerKind.Broken);
+        }
+
+        private static bool TryNormalize(string text, string canonical, out string result)
+        {
+            result = text;
+            var sequence = int.Parse(Regex.Match(canonical, @"\d+").Value);
             var separator = @"[\s_\-:：.．＿－\u200B-\u200D\uFEFF]*";
             var pattern = @"(?<left>[\p{Ps}<＜]\s*)?[OＯ]" + separator + @"[TＴ]" + separator +
                 @"[KＫ]" + separator + @"[EＥ]" + separator + @"[EＥ]" + separator + @"[PＰ]" +
                 separator + @"[0０]*" + BuildDigitPattern(sequence) + @"(?!\d)(?<right>\s*[\p{Pe}>＞])?";
-            return Regex.Replace(text, pattern, match =>
+            var matches = Regex.Matches(text, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            foreach (Match match in matches.Cast<Match>().Reverse())
             {
-                if (match.Value == canonicalToken) return match.Value;
-                const string opening = "⟦[［(（【<＜{｛";
-                const string closing = "⟧]］)）】>＞}｝";
-                var left = match.Groups["left"].Value;
-                var right = match.Groups["right"].Value;
-                if (left.Length > 0 && right.Length > 0)
-                {
-                    var pair = opening.IndexOf(left[0]);
-                    if (pair >= 0 && pair == closing.IndexOf(right[right.Length - 1])) return canonicalToken;
-                }
-                return left + canonicalToken + right;
-            }, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                var marker = ParseMarker(match, canonical);
+                if (marker.Kind == MarkerKind.Broken) return false;
+                if (marker.Kind == MarkerKind.Compatible)
+                    result = result.Remove(marker.Start, marker.Length).Insert(marker.Start, canonical);
+            }
+            return true;
         }
 
         private static string BuildDigitPattern(int value)

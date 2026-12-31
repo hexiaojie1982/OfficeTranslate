@@ -284,6 +284,8 @@ namespace OfficeTranslate.Tests
         [DataRow("W/Bond\rW/Bond", "W/Bond（金线键合）\rW/Bond（金线键合）", null, "")]
         [DataRow("The lamp is ready.\rThe fan is ready.", "丢失段界",
             "灯已就绪。⟦OT_KEEP_0001⟧按目标语言自然调整语序", "灯已就绪。\rThe fan is ready.")]
+        [DataRow("예상", "（一）预计（二）预期", null, null)]
+        [DataRow("예상", "（一）预计（二）预期", "预计", "预计")]
         public async Task AuditPowerPoint(string source, string first, string? retry, string? replacement)
         {
             using var pump = OfficeUiDispatcherTests.StartPumpingSta();
@@ -344,6 +346,40 @@ namespace OfficeTranslate.Tests
                     }, buffer.Properties.Where(p => p.Start == start && p.End == end).Select(p => (p.Name, p.Value)).ToArray());
                 }
             }
+        }
+
+        [DataTestMethod]
+        [DataRow("range")]
+        [DataRow("shape")]
+        [DataRow("table")]
+        public async Task AuditPowerPointTrailingParagraphs(string kind)
+        {
+            using var pump = OfficeUiDispatcherTests.StartPumpingSta();
+            var ui = pump.Dispatcher;
+            var office = new Host("PowerPoint", ui);
+            var settings = PromptEchoTests.Settings();
+            settings.SourceLanguage = "英语";
+            var handler = new PromptEchoTests.Handler { Reply = _ => "开灯。" };
+            using var client = new TranslationClient(handler);
+            const string source = "Start lamp.\r\r\r";
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                settings.BilingualMode = pass == 2;
+                var buffer = new Buffer(source, 255, 16711680);
+                var targets = await ui.InvokeAsync(() => office.PowerPointTargets(kind, buffer));
+                var summary = new TranslationTaskSummary(1);
+                var method = Service("PowerPoint").GetMethod("TranslateTargetsAsync", Private)!;
+                await (Task)method.Invoke(null, new object[] { targets, client, settings, CancellationToken.None,
+                    new Action<string>(_ => { }), ui, summary })!;
+                Assert.AreEqual(pass == 1 ? "开灯。\r\r\r" : source + "\r开灯。", buffer.Text);
+                Assert.AreEqual(1, buffer.Writes);
+                Assert.AreEqual(pass - 1, summary.CacheHits);
+                Assert.AreEqual(0, summary.NeedsReview);
+                CollectionAssert.AreEqual(new[] { "Start lamp." }, handler.Inputs);
+            }
+            var other = await client.TranslateDetailedAsync("Start lamp.\r\r", settings, CancellationToken.None);
+            Assert.IsFalse(other.FromCache);
+            Assert.AreEqual(2, handler.Inputs.Count);
         }
 
         internal const string Source = "AA-17 ready.";

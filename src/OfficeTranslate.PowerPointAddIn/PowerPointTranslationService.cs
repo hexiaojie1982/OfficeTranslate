@@ -673,12 +673,27 @@ namespace OfficeTranslate.PowerPointAddIn
             if (shape.HasTextFrame == Office.MsoTriState.msoTrue && shape.TextFrame.HasText == Office.MsoTriState.msoTrue)
             {
                 var range = shape.TextFrame2.TextRange;
-                // Generated OCR text frames have a host terminator. A selected
-                // range, ordinary frame or table cell owns all its paragraphs.
                 var text = range.Text ?? string.Empty;
-                if (includeOcrOverlays && IsOcrOverlay(shape)) text = text.TrimEnd('\r', '\n');
+                if (includeOcrOverlays && IsOcrOverlay(shape))
+                    text = SelectedOverlayText(range, text);
                 if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(range, text));
             }
+        }
+
+        private static string SelectedOverlayText(Office.TextRange2 range, string text)
+        {
+            // Only the part outside the selected range can be a host terminator.
+            // A CRLF is indivisible, and a tag by itself says nothing about length.
+            if (!text.EndsWith("\r", StringComparison.Ordinal) && !text.EndsWith("\n", StringComparison.Ordinal))
+                return text;
+            var width = text.EndsWith("\r\n", StringComparison.Ordinal) ? 2 : 1;
+            try
+            {
+                var length = range.Length;
+                if (length == text.Length - width) return text.Substring(0, length);
+            }
+            catch (COMException) { }
+            return text;
         }
 
         private static bool IsOcrOverlay(PowerPoint.Shape shape)

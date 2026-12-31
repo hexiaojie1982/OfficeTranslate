@@ -68,7 +68,8 @@ namespace OfficeTranslate.Tests
                 return Unexpected(call);
             }, type.FullName == "Microsoft.Office.Interop.PowerPoint.GroupShapes" ? typeof(IDispatchGroupItems) : null).GetTransparentProxy();
 
-            public object TextShape(string text, bool ocr, Action<string> write, bool forbidText = false)
+            public object TextShape(string text, bool ocr, Action<string> write,
+                bool forbidText = false, int? rangeLength = null)
             {
                 var shapeType = Type("Shape");
                 var frameType = shapeType.GetProperty("TextFrame2")!.PropertyType;
@@ -77,6 +78,7 @@ namespace OfficeTranslate.Tests
                 range = Proxy(rangeType, call =>
                 {
                     if (call.MethodName == "get_Text") return text;
+                    if (call.MethodName == "get_Length") return rangeLength ?? text.Length;
                     if (call.MethodName == "get_Runs") return range!;
                     if (call.MethodName == "set_Text") { write((string)call.Args[0]); return null; }
                     return Unexpected(call);
@@ -185,6 +187,55 @@ namespace OfficeTranslate.Tests
         }
 
         [DataTestMethod]
+        [DataRow("Start lamp.\r\r\r", 13, "Start lamp.\r\r")]
+        [DataRow("Start lamp.\r\r\r", 14, "Start lamp.\r\r\r")]
+        [DataRow("Start lamp.\r\r\r", 11, "Start lamp.\r\r\r")]
+        [DataRow("Start lamp.\r\n\r\n", 13, "Start lamp.\r\n")]
+        [DataRow("Start lamp.\r\n\r\n", 15, "Start lamp.\r\n\r\n")]
+        [DataRow("Start lamp.\r\n", 13, "Start lamp.\r\n")]
+        [DataRow("Start lamp.\r\n", 12, "Start lamp.\r\n")]
+        public void AuditOcrRangeTerminator(string raw, int length, string expected)
+        {
+            var host = new Host("PowerPoint");
+            string? written = null;
+            var shape = host.TextShape(raw, true, text => written = text, rangeLength: length);
+            host.AssertWrite(host.ReadSelection(host.Selection(false, shape)), expected,
+                () => Assert.AreEqual("译文", written));
+        }
+
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async System.Threading.Tasks.Task AuditSelectedParagraphs(bool marked)
+        {
+            const string source = "Start lamp.\r\r\r";
+            var host = new Host("PowerPoint");
+            var settings = PromptEchoTests.Settings();
+            settings.SourceLanguage = "英语";
+            var handler = new PromptEchoTests.Handler { Reply = _ => "开灯。" };
+            using var client = new TranslationClient(handler);
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                var writes = new System.Collections.Generic.List<string>();
+                var shape = host.TextShape(source, marked, writes.Add);
+                var target = host.ReadSelection(host.Selection(false, shape))[0]!;
+                var text = (string)target.GetType().GetProperty("Text")!.GetValue(target)!;
+                Assert.AreEqual(source, text);
+                var result = await client.TranslateDetailedAsync(text, settings, System.Threading.CancellationToken.None);
+                Assert.AreEqual("开灯。\r\r\r", result.Text);
+                Assert.AreEqual("开灯。", result.BilingualText);
+                Assert.AreEqual(pass == 2, result.FromCache);
+                Assert.AreEqual(1, handler.Inputs.Count);
+                Assert.AreEqual("Start lamp.", handler.Inputs[0]);
+                target.GetType().GetMethod("Write")!.Invoke(target, new object[] { result, pass == 2 });
+                CollectionAssert.AreEqual(new[] { pass == 1 ? "开灯。\r\r\r" : source + "\r开灯。" }, writes);
+            }
+            var shorter = await client.TranslateDetailedAsync("Start lamp.", settings, System.Threading.CancellationToken.None);
+            Assert.IsFalse(shorter.FromCache);
+            Assert.AreEqual(2, handler.Inputs.Count);
+        }
+
+        [DataTestMethod]
         [DataRow("Excel", 0, false)]
         [DataRow("Excel", 2, false)]
         [DataRow("Excel", 2, true)]
@@ -195,7 +246,8 @@ namespace OfficeTranslate.Tests
         {
             var host = new Host(name);
             string? written = null;
-            var shape = host.Wrap(depth, taggedGroup, host.TextShape("OCR source\r\n", true, text => written = text));
+            var shape = host.Wrap(depth, taggedGroup, host.TextShape("OCR source\r\n", true,
+                text => written = text, rangeLength: "OCR source".Length));
             host.AssertWrite(host.ReadSelection(host.Selection(false, shape)), "OCR source", () => Assert.AreEqual("译文", written));
         }
 

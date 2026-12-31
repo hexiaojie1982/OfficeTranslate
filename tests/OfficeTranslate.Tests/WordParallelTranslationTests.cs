@@ -327,14 +327,23 @@ namespace OfficeTranslate.Tests
                 new[] { 500, 500, 500, 100 }, failSecondChunk);
         }
 
-        private static async Task CheckLongBlock(string source, int[] sizes, bool fail)
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task RussianWordsCommitOnlyAfterAllChunks(bool failSecondChunk)
+        {
+            var source = string.Join(" ", Enumerable.Repeat(new string('я', 499), 3)) + " " + new string('я', 100);
+            await CheckLongBlock(source, new[] { 500, 500, 500, 100 }, failSecondChunk, "俄语");
+        }
+
+        private static async Task CheckLongBlock(string source, int[] sizes, bool fail, string language = "自动检测")
         {
             using (var pump = OfficeUiDispatcherTests.StartPumpingSta())
             using (var handler = new LongBlockHandler(fail ? Math.Min(2, sizes.Length) : 0))
             using (var client = new TranslationClient(handler))
             {
                 var settings = new TranslationSettings { Provider = ProviderKind.OpenAiCompatible, BaseUrl = "https://fixture.invalid/v1",
-                    Model = Guid.NewGuid().ToString(), SourceLanguage = "自动检测", TargetLanguage = "简体中文", MaxCharactersPerChunk = 500 };
+                    Model = Guid.NewGuid().ToString(), SourceLanguage = language, TargetLanguage = "简体中文", MaxCharactersPerChunk = 500 };
                 var writes = new List<string>();
                 var summary = new TranslationTaskSummary(1);
                 await WordTextTranslation.RunAsync(new[] { new WordTextTarget(source, writes.Add) },
