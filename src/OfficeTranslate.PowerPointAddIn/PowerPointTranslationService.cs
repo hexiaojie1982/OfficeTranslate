@@ -41,49 +41,7 @@ namespace OfficeTranslate.PowerPointAddIn
                 var total = targets.Count + images.Count;
                 var summary = Summary = new TranslationTaskSummary(total);
                 ui.LogProbe("text_loop_before");
-                var context = new TranslationClient.ContextTranslator(client, settings);
-                TranslationResult[] group = Array.Empty<TranslationResult>();
-                var groupStart = 0;
-                for (var i = 0; i < targets.Count; i++)
-                {
-                    token.ThrowIfCancellationRequested();
-                    progress($"OfficeTranslate：正在翻译 {i + 1}/{total}");
-                    var target = targets[i];
-                    if (i >= groupStart + group.Length)
-                    {
-                        groupStart = i;
-                        var count = context.GroupSize(i, targets.Count, index => targets[index].Content.MergeableText,
-                            index => !targets[index].StartsSlide);
-                        if (count == 1)
-                            group = new[] { await target.Content.TranslateAsync(
-                                (text, cancellation) => client.TranslateDetailedAsync(text, settings, cancellation), token, context) };
-                        else
-                        {
-                            var texts = new string[count];
-                            for (var j = 0; j < count; j++) texts[j] = targets[i + j].Content.Text;
-                            group = await context.TranslateGroupAsync(texts, token);
-                        }
-                    }
-                    var result = group[i - groupStart];
-                    token.ThrowIfCancellationRequested();
-                    if (result.Changed)
-                    {
-                        // M2: the writeback touches the PowerPoint object
-                        // model, so it runs on the Office UI (STA) thread
-                        // explicitly instead of on whatever thread the network
-                        // await resumed on.
-                        await ui.InvokeAsync(() =>
-                        {
-                            // N3: re-check inside the queued UI callback. The
-                            // token may have been cancelled after the
-                            // pre-queue check but before this callback ran.
-                            token.ThrowIfCancellationRequested();
-                            target.Write(result, settings.BilingualMode);
-                        });
-                    }
-                    summary.Record(result);
-                    progress($"OfficeTranslate：已完成 {i + 1}/{total}");
-                }
+                await TranslateTargetsAsync(targets, client, settings, token, progress, ui, summary);
                 ui.LogProbe("text_loop_after");
                 ui.LogProbe("image_loop_before");
                 for (var i = 0; i < images.Count; i++)
@@ -564,11 +522,59 @@ namespace OfficeTranslate.PowerPointAddIn
             return result;
         }
 
+        private static async Task TranslateTargetsAsync(List<Target> targets, TranslationClient client,
+            TranslationSettings settings, CancellationToken token, Action<string> progress, OfficeUiDispatcher ui,
+            TranslationTaskSummary summary)
+        {
+            var total = summary.Total;
+            var context = new TranslationClient.ContextTranslator(client, settings);
+            TranslationResult[] group = Array.Empty<TranslationResult>();
+            var groupStart = 0;
+            for (var i = 0; i < targets.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                progress($"OfficeTranslate：正在翻译 {i + 1}/{total}");
+                var target = targets[i];
+                if (i >= groupStart + group.Length)
+                {
+                    groupStart = i;
+                    var count = context.GroupSize(i, targets.Count, index => targets[index].Content.MergeableText,
+                        index => targets[index].Header.Follows(targets[index - 1].Header));
+                    if (count == 1)
+                        group = new[] { await target.Content.TranslateAsync(
+                            (text, cancellation) => client.TranslateDetailedAsync(text, settings, cancellation), token, context) };
+                    else
+                    {
+                        var texts = new string[count];
+                        for (var j = 0; j < count; j++) texts[j] = targets[i + j].Content.Text;
+                        group = await context.TranslateGroupAsync(texts, token);
+                    }
+                }
+                var result = group[i - groupStart];
+                token.ThrowIfCancellationRequested();
+                if (result.Changed)
+                {
+                    // M2: the writeback touches the PowerPoint object
+                    // model, so it runs on the Office UI (STA) thread
+                    // explicitly instead of on whatever thread the network
+                    // await resumed on.
+                    await ui.InvokeAsync(() =>
+                    {
+                        // N3: re-check inside the queued UI callback. The
+                        // token may have been cancelled after the
+                        // pre-queue check but before this callback ran.
+                        token.ThrowIfCancellationRequested();
+                        target.Write(result, settings.BilingualMode);
+                    });
+                }
+                summary.Record(result);
+                progress($"OfficeTranslate：已完成 {i + 1}/{total}");
+            }
+        }
+
         private static void AddSlide(PowerPoint.Slide slide, List<Target> result)
         {
-            var first = result.Count;
             foreach (PowerPoint.Shape shape in slide.Shapes) AddShape(shape, result);
-            if (first < result.Count) result[first].StartsSlide = true;
         }
 
         private List<Target> ReadSelection()
@@ -611,6 +617,7 @@ namespace OfficeTranslate.PowerPointAddIn
             if (shape.HasTable != Office.MsoTriState.msoTrue) return 0;
             var selected = 0;
             var seenCells = new HashSet<IntPtr>();
+            var header = HeaderRegion(shape);
             for (var row = 1; row <= shape.Table.Rows.Count; row++)
                 for (var column = 1; column <= shape.Table.Columns.Count; column++)
                 {
@@ -624,7 +631,8 @@ namespace OfficeTranslate.PowerPointAddIn
                         finally { Marshal.Release(identity); }
                         selected++;
                         if (cellShape.TextFrame2.HasText == Office.MsoTriState.msoTrue)
-                            AddRange(cellShape.TextFrame2.TextRange, result);
+                            AddRange(cellShape.TextFrame2.TextRange, result,
+                                row == 1 && header != null ? new HeaderPosition(header, column) : default);
                     }
                     catch (COMException) { }
                 }
@@ -645,6 +653,7 @@ namespace OfficeTranslate.PowerPointAddIn
             if (shape.HasTable == Office.MsoTriState.msoTrue)
             {
                 var seenCells = new HashSet<IntPtr>();
+                var header = HeaderRegion(shape);
                 for (var row = 1; row <= shape.Table.Rows.Count; row++)
                     for (var column = 1; column <= shape.Table.Columns.Count; column++)
                     {
@@ -655,7 +664,8 @@ namespace OfficeTranslate.PowerPointAddIn
                             try { if (!seenCells.Add(identity)) continue; }
                             finally { Marshal.Release(identity); }
                             if (cellShape.TextFrame2.HasText == Office.MsoTriState.msoTrue)
-                                AddRange(cellShape.TextFrame2.TextRange, result);
+                                AddRange(cellShape.TextFrame2.TextRange, result,
+                                    row == 1 && header != null ? new HeaderPosition(header, column) : default);
                         }
                         catch (COMException) { }
                     }
@@ -665,10 +675,16 @@ namespace OfficeTranslate.PowerPointAddIn
                 AddRange(shape.TextFrame2.TextRange, result);
         }
 
-        private static void AddRange(Office.TextRange2 range, List<Target> result)
+        private static object? HeaderRegion(PowerPoint.Shape shape)
+        {
+            try { return shape.Table.FirstRow ? new object() : null; }
+            catch (COMException) { return null; }
+        }
+
+        private static void AddRange(Office.TextRange2 range, List<Target> result, HeaderPosition header = default)
         {
             var text = range.Text?.TrimEnd('\r', '\n') ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(range, text));
+            if (!string.IsNullOrWhiteSpace(text)) result.Add(new Target(range, text) { Header = header });
         }
 
         private sealed class Target
@@ -679,12 +695,13 @@ namespace OfficeTranslate.PowerPointAddIn
                 _range = range;
                 Content = ShapeTextFormatting.Capture(range, text);
             }
-            public bool StartsSlide { get; set; }
+            public HeaderPosition Header { get; set; }
             public FormattedText Content { get; }
             public string Text => Content.Text;
             public void Write(TranslationResult result, bool bilingual)
             {
-                var translated = result.Text.TrimEnd('\r', '\n');
+                if (!result.Changed) return;
+                var translated = (bilingual ? result.BilingualText : result.Text).TrimEnd('\r', '\n');
                 var prefix = bilingual ? Text + "\r" : "";
                 _range.Text = prefix + translated;
                 Content.Apply(result, translated.Length, prefix.Length);

@@ -624,13 +624,12 @@ namespace OfficeTranslate.ExcelAddIn
             // actually get translated.
             foreach (Excel.Range area in range.Areas)
             {
+                var headers = ReadHeaders(area);
                 var values = RangeGridHelper.Normalize(area.Value2);
                 var formulas = RangeGridHelper.Normalize(area.Formula);
                 var formulaFlags = RangeGridHelper.Normalize(area.HasFormula);
                 var rows = values.GetLength(0);
                 var cols = values.GetLength(1);
-                var lastRow = -1;
-                var lastColumn = -1;
                 for (var r = 0; r < rows; r++)
                     for (var c = 0; c < cols; c++)
                     {
@@ -646,13 +645,33 @@ namespace OfficeTranslate.ExcelAddIn
                                 targetCell.Value2 = ExcelCellText.Literal(text);
                                 if (bilingual) targetCell.WrapText = true;
                             }, () => CaptureCell(targetCell, value),
-                                adjacent: (lastRow == r && lastColumn + 1 == c) || (lastColumn == c && lastRow + 1 == r)));
-                            lastRow = r;
-                            lastColumn = c;
+                                headers.TryGetValue((r, c), out var header) ? header : default));
                         }
                     }
             }
             return result;
+        }
+
+        private static Dictionary<(int, int), HeaderPosition> ReadHeaders(Excel.Range area)
+        {
+            var headers = new Dictionary<(int, int), HeaderPosition>();
+            try
+            {
+                foreach (Excel.ListObject table in area.Worksheet.ListObjects)
+                {
+                    if (!table.ShowHeaders) continue;
+                    var row = table.HeaderRowRange;
+                    var index = row.Row - area.Row;
+                    if (index < 0 || index >= area.Rows.Count) continue;
+                    var region = new object();
+                    var first = row.Column - area.Column;
+                    var end = Math.Min(area.Columns.Count, first + row.Columns.Count);
+                    for (var c = Math.Max(0, first); c < end; c++)
+                        headers[(index, c)] = new HeaderPosition(region, c);
+                }
+            }
+            catch (COMException) { headers.Clear(); }
+            return headers;
         }
 
         private static FormattedText CaptureCell(Excel.Range cell, string value)
@@ -720,7 +739,7 @@ namespace OfficeTranslate.ExcelAddIn
                     var text = range.Text?.TrimEnd('\r', '\n') ?? string.Empty;
                     if (!string.IsNullOrWhiteSpace(text))
                         result.Add(new Target(text, (value, bilingual) => range.Text = value,
-                            () => ShapeTextFormatting.Capture(range, text), adjacent: false));
+                            () => ShapeTextFormatting.Capture(range, text)));
                     return;
                 }
             }

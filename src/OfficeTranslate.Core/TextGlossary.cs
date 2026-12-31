@@ -7,18 +7,16 @@ namespace OfficeTranslate.Core
 {
     internal sealed class TextGlossary
     {
-        private readonly Dictionary<string, string> _targets = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _targets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly Regex? _terms;
-        private static readonly Regex EqualsSeparator = new Regex(@"=>|[=＝]");
-        private static readonly Regex AlternateSeparator = new Regex(@"->|→|\t|[：:]|[,，]");
+        private static readonly Regex Separator = new Regex(@"=>|->|→|[=＝\t:：,，]");
 
         public TextGlossary(string entries)
         {
             foreach (var line in (entries ?? string.Empty).Split('\r', '\n'))
             {
                 var row = line.Trim().TrimStart('\uFEFF').Trim();
-                var separator = EqualsSeparator.Match(row);
-                if (!separator.Success) separator = AlternateSeparator.Match(row);
+                var separator = Separator.Match(row);
                 if (!separator.Success) continue;
                 var source = row.Substring(0, separator.Index).Trim();
                 var target = row.Substring(separator.Index + separator.Length).Trim();
@@ -30,11 +28,21 @@ namespace OfficeTranslate.Core
                 if ((source.Equals("source", StringComparison.OrdinalIgnoreCase) &&
                      target.Equals("target", StringComparison.OrdinalIgnoreCase)) ||
                     (source == "原词" && target == "译名")) continue;
-                if (source.Length > 0 && target.Length > 0 && !_targets.ContainsKey(source))
-                    _targets.Add(source, target);
+                if (source.Length > 0 && target.Length > 0)
+                    _targets[source] = target;
             }
             if (_targets.Count > 0)
-                _terms = new Regex(string.Join("|", _targets.Keys.OrderByDescending(s => s.Length).Select(Regex.Escape)));
+                _terms = new Regex(string.Join("|", _targets.Keys.OrderByDescending(s => s.Length).Select(Pattern)),
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        }
+
+        private static bool Word(char c) => char.IsDigit(c) || c == '_' || SourceLanguageProtector.IsLatin(c);
+
+        internal static string Pattern(string term)
+        {
+            const string word = @"[\p{Nd}_A-Za-z\u00C0-\u024F\u1E00-\u1EFF\uFF21-\uFF3A\uFF41-\uFF5A]";
+            return (Word(term[0]) ? "(?<!" + word + ")" : "") + Regex.Escape(term) +
+                (Word(term[term.Length - 1]) ? "(?!" + word + ")" : "");
         }
 
         public string? TargetFor(string source) =>

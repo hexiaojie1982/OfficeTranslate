@@ -59,7 +59,7 @@ namespace OfficeTranslate.Tests
         public async Task WholeProtectionFailure_ThreeParagraphsTranslateWithoutReview(ProviderKind provider)
         {
             var source = string.Join("\r", Sources);
-            var handler = new Handler(provider, (input, call) => call <= 2 ? WholeFailure(input) : ParagraphOutput(input));
+            var handler = new Handler(provider, (input, call) => call == 1 ? "段界丢失" : call == 2 ? BrokenTokens : ParagraphOutput(input));
             using (var client = new TranslationClient(handler))
             {
                 var settings = Settings(provider);
@@ -119,6 +119,24 @@ namespace OfficeTranslate.Tests
                 Assert.AreEqual(5, handler.Inputs.Count);
                 Assert.AreEqual(2, result.FallbackTranslatedParagraphs);
                 Assert.IsFalse(result.NeedsReview);
+            }
+        }
+
+        [TestMethod]
+        public async Task AlignedBlockRetriesOnlyFailedMiddleAndOmitsItFromBilingualText()
+        {
+            var source = string.Join("\r\n", Sources);
+            var handler = new Handler(ProviderKind.OpenAiCompatible, (input, call) =>
+                call == 1 ? Outputs[0] + "\r\n" + Sources[1] + "\r\n" + Outputs[2] : "请翻译以下内容");
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync(source, Settings(), CancellationToken.None);
+                Assert.AreEqual(Outputs[0] + "\r\n" + Sources[1] + "\r\n" + Outputs[2], result.Text);
+                Assert.AreEqual(Outputs[0] + "\r\n" + Outputs[2], result.BilingualText);
+                Assert.IsTrue(result.Partial && result.NeedsReview);
+                Assert.AreEqual(1, result.PromptEchoReviews);
+                Assert.AreEqual(2, handler.Inputs.Count);
+                Assert.IsFalse(handler.Inputs[1].Contains("SESS"));
             }
         }
 
@@ -219,12 +237,12 @@ namespace OfficeTranslate.Tests
         [TestMethod]
         public async Task FullyProtectedParagraph_RemainsExactWithoutRequestOrReview()
         {
-            var handler = new Handler(ProviderKind.OpenAiCompatible, (input, call) => call <= 2 ? WholeFailure(input) : ParagraphOutput(input));
+            var handler = new Handler(ProviderKind.OpenAiCompatible, (input, call) => ParagraphOutput(input));
             using (var client = new TranslationClient(handler))
             {
                 var result = await client.TranslateDetailedAsync(Sources[0] + "\rOnly English\r" + Sources[1], Settings(), CancellationToken.None);
                 Assert.AreEqual(Outputs[0] + "\rOnly English\r" + Outputs[1], result.Text);
-                Assert.IsFalse(result.NeedsReview); Assert.AreEqual(4, handler.Inputs.Count);
+                Assert.IsFalse(result.NeedsReview); Assert.AreEqual(2, handler.Inputs.Count);
             }
         }
 
@@ -234,7 +252,7 @@ namespace OfficeTranslate.Tests
             using (var cancellation = new CancellationTokenSource())
             {
                 var handler = new Handler(ProviderKind.OpenAiCompatible, (input, call) => {
-                    if (call <= 2) return WholeFailure(input);
+                    if (call <= 2) return BrokenTokens;
                     cancellation.Cancel(); return Outputs[0]; });
                 using (var client = new TranslationClient(handler))
                     await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => client.TranslateDetailedAsync(string.Join("\r", Sources), Settings(), cancellation.Token));

@@ -64,7 +64,8 @@ namespace OfficeTranslate.Tests
             var protectedText = SourceLanguageProtector.Protect("使用API和SDK开发", "简体中文");
 
             Assert.IsTrue(protectedText.PreservesProtectedSegmentsInOrder("使用API和SDK开发"));
-            Assert.IsFalse(protectedText.PreservesProtectedSegmentsInOrder("使用SDK和API开发"));
+            Assert.IsTrue(protectedText.PreservesProtectedSegmentsInOrder("使用SDK和API开发"));
+            Assert.IsFalse(protectedText.PreservesProtectedSegmentsInOrder("使用SDK和API及API开发"));
             Assert.IsFalse(protectedText.PreservesProtectedSegmentsInOrder("使用API开发"));
         }
 
@@ -77,6 +78,28 @@ namespace OfficeTranslate.Tests
             var restored = protectedText.Restore("Line1⟦OT_KEEP_0001⟧Line2");
 
             Assert.AreEqual("Line1\r\nLine2", restored);
+        }
+
+        [DataTestMethod]
+        [DataRow("测试⟦OT_KEEP_0002⟧")]
+        [DataRow("⟦OT_KEEP_0001⟧测试")]
+        [DataRow("⟦OT_KEEP_0001⟧测试⟦OT_KEEP_0002⟧⟦OT_KEEP_0002⟧")]
+        [DataRow("⟦OT_KEEP_0001⟧测试⟦OT_KEEP_0002⟧⟦OT_KEEP_0003⟧")]
+        public void RestoreRequiresAllIssuedTokensExactlyOnce(string output)
+        {
+            var part = SourceLanguageProtector.Protect("API测试SDK", "简体中文");
+            Assert.ThrowsException<ProtectedContentException>(() => part.Restore(output));
+        }
+
+        [TestMethod]
+        public void RestoreAllowsVariantAndLiteralButForbidsCrossParagraphMovement()
+        {
+            var part = SourceLanguageProtector.Protect("API测试\rSDK版本", "简体中文");
+            Assert.ThrowsException<ProtectedContentException>(() =>
+                part.Restore("⟦OT_KEEP_0003⟧测试⟦OT_KEEP_0002⟧⟦OT_KEEP_0001⟧版本"));
+            Assert.AreEqual("API测试\rSDK版本", part.Restore("［ＯＴ＿ＫＥＥＰ＿０００１］测试⟦OT_KEEP_0002⟧⟦OT_KEEP_0003⟧版本"));
+            var literal = SourceLanguageProtector.Protect("⟦OT_KEEP_0001⟧\r测试", "自动检测");
+            Assert.AreEqual("⟦OT_KEEP_0001⟧\r试验", literal.Restore("⟦OT_KEEP_0001⟧⟦OT_KEEP_0002⟧试验"));
         }
 
         [TestMethod]

@@ -144,7 +144,7 @@ namespace OfficeTranslate.WordAddIn
                         undo.StartCustomRecord(bilingual ? $"OfficeTranslate 双语排版 {blockNumber}/{targets.Count}" : $"OfficeTranslate 翻译 {blockNumber}/{targets.Count}");
                         try { WriteTarget(target, result, bilingual); }
                         finally { undo.EndCustomRecord(); }
-                    }, target.Adjacent));
+                    }, target.Header));
                 }
                 await WordTextTranslation.RunAsync(textTargets, settings, summary, images.Count,
                     (text, workToken) => client.TranslateDetailedAsync(text, settings, workToken),
@@ -1701,7 +1701,7 @@ namespace OfficeTranslate.WordAddIn
             // body text. A mixed text selection can still contain both targets.
             var hasSelectedText = selection.Type != WdSelectionType.wdSelectionShape
                 && range.Start != range.End && HasTranslatableText(range.Text);
-            if (hasSelectedText) result.Add(ToTarget(range));
+            if (hasSelectedText && !ReadSelectedHeaders(range, result)) result.Add(ToTarget(range));
 
             ShapeRange shapes;
             try { shapes = selection.ShapeRange; }
@@ -1755,15 +1755,16 @@ namespace OfficeTranslate.WordAddIn
 
         private static void WriteTarget(Target target, TranslationResult result, bool bilingual)
         {
+            if (!result.Changed) return;
             var range = target.Range;
-            var translatedText = result.Text.TrimEnd('\r', '\a');
+            var translatedText = (bilingual ? result.BilingualText : result.Text).TrimEnd('\r', '\a');
             if (bilingual)
             {
                 var insertion = target.Shape == null ? range.Duplicate : ToTarget(range).Range;
                 insertion.Collapse(WdCollapseDirection.wdCollapseEnd);
+                var offset = insertion.Start - range.Start + 1;
                 insertion.InsertAfter("\r" + translatedText);
-                if (result.RunEnds != null)
-                    target.Content.Apply(result, translatedText.Length, target.Text.Length + 1);
+                target.Content.Apply(result, translatedText.Length, offset, restoreSource: false);
                 return;
             }
 
@@ -1777,15 +1778,34 @@ namespace OfficeTranslate.WordAddIn
         {
             var result = new List<Target>();
             // P0 (4ca3b46 review): read the entry document's paragraphs.
-            var adjacent = false;
             foreach (Paragraph paragraph in TaskDocument().StoryRanges[WdStoryType.wdMainTextStory].Paragraphs)
             {
                 var target = ToTarget(paragraph.Range);
-                target.Adjacent = adjacent;
-                adjacent = HasTranslatableText(target.Text);
-                if (adjacent) result.Add(target);
+                if (HasTranslatableText(target.Text)) result.Add(target);
             }
             return result;
+        }
+
+        private static bool ReadSelectedHeaders(Range selection, List<Target> targets)
+        {
+            try
+            {
+                if (!selection.get_Information(WdInformation.wdWithInTable).Equals(true) || selection.Cells.Count < 2)
+                    return false;
+                var cells = selection.Cells;
+                if (cells[1].Range.Start != selection.Start || cells[cells.Count].Range.End != selection.End)
+                    return false;
+                var selected = new List<Target>();
+                foreach (Cell cell in cells)
+                {
+                    var target = ToTarget(cell.Range);
+                    if (!target.IsHeader) return false;
+                    if (HasTranslatableText(target.Text)) selected.Add(target);
+                }
+                targets.AddRange(selected);
+                return true;
+            }
+            catch (COMException) { return false; }
         }
 
         private static Target ToTarget(Range range)
@@ -1795,7 +1815,20 @@ namespace OfficeTranslate.WordAddIn
             while (contentLength > 0 && (raw[contentLength - 1] == '\r' || raw[contentLength - 1] == '\a')) contentLength--;
             var liveRange = range.Duplicate;
             liveRange.End = liveRange.Start + contentLength;
-            return new Target(liveRange, raw.Substring(0, contentLength));
+            var target = new Target(liveRange, raw.Substring(0, contentLength));
+            if (!raw.EndsWith("\a", StringComparison.Ordinal)) return target;
+            try
+            {
+                var cell = range.Cells[1];
+                var full = cell.Range;
+                if (full.Start == range.Start && full.End == range.End && full.Rows[1].HeadingFormat == -1)
+                {
+                    target.Header = new HeaderPosition((full.Tables[1].Range.Start, cell.RowIndex), cell.ColumnIndex);
+                    target.IsHeader = true;
+                }
+            }
+            catch (COMException) { }
+            return target;
         }
 
         private static string StripMarks(string text) => text.TrimEnd('\r', '\a');
@@ -1835,7 +1868,8 @@ namespace OfficeTranslate.WordAddIn
             }
             public Range Range { get; }
             public Shape? Shape { get; }
-            public bool Adjacent { get; set; }
+            public HeaderPosition Header { get; set; }
+            public bool IsHeader { get; set; }
             public string Text { get; }
             public FormattedText Content { get; }
         }

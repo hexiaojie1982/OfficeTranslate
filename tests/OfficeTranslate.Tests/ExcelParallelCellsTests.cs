@@ -38,11 +38,61 @@ namespace OfficeTranslate.Tests
                 });
                 var summary = new TranslationTaskSummary(1);
                 await ExcelTextTranslation.RunAsync(new[] { target }, new TranslationSettings { BilingualMode = true },
-                    summary, (text, token) => Task.FromResult(TranslationResult.Translated(text == "A" ? "Alpha" : "蓝")),
+                    summary, (text, token) => Task.FromResult(TranslationResult.Translated(text == "A blue" ? "Alpha 蓝" : throw new AssertFailedException(text))),
                     CancellationToken.None, _ => { }, pump.Dispatcher);
                 CollectionAssert.AreEqual(new[] { "A blue" + Environment.NewLine + "Alpha 蓝" }, writes);
-                CollectionAssert.AreEqual(new[] { (1, 0, 2), (2, 2, 4), (1, 8, 6), (2, 14, 1) }, spans);
+                CollectionAssert.AreEqual(new[] { (1, 0, 2), (2, 2, 4), (1, 8, 2), (2, 10, 5) }, spans);
                 Assert.AreEqual(1, summary.Translated);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task PartialCellWritesOnlyValidatedParagraphsAndFailedCellIsUntouched(bool bilingual)
+        {
+            using (var pump = OfficeUiDispatcherTests.StartPumpingSta())
+            {
+                var settings = PromptEchoTests.Settings();
+                settings.BilingualMode = bilingual;
+                settings.MaxParallelCells = 1;
+                var handler = new PromptEchoTests.Handler();
+                handler.Reply = _ => handler.Inputs.Count == 1 ? "开始\r\nMiddle\r\n结束" : "请翻译以下内容";
+                var writes = new List<string>();
+                var spans = new List<(int, int, int)>();
+                const string source = "Start\r\nMiddle\r\nEnd";
+                var targets = new[] {
+                    new ExcelTextTarget(source, (text, _) => writes.Add(text), () =>
+                    {
+                        var content = new FormattedText(source);
+                        void Run(int end, int style) => content.AddRun(end, (start, length) =>
+                        {
+                            Assert.IsTrue(pump.Dispatcher.IsUiThread);
+                            spans.Add((style, start, length));
+                        });
+                        Run(7, 1);
+                        Run(13, 2);
+                        Run(source.Length, 3);
+                        return content;
+                    }),
+                    new ExcelTextTarget("Failure", (text, _) => Assert.Fail("Failure must not write.")) };
+                using (var client = new TranslationClient(handler))
+                {
+                    var summary = new TranslationTaskSummary(2);
+                    await ExcelTextTranslation.RunAsync(targets, settings, summary,
+                        (text, token) => client.TranslateDetailedAsync(text, settings, token),
+                        CancellationToken.None, _ => { }, pump.Dispatcher);
+                    Assert.AreEqual(1, summary.TextPartiallyTranslated);
+                    Assert.AreEqual(1, summary.TextUnchangedNeedsReview);
+                    Assert.AreEqual(2, summary.PromptEchoReviews);
+                    Assert.AreEqual(1, writes.Count);
+                    Assert.AreEqual(bilingual ? source + Environment.NewLine + "开始\r\n结束" :
+                        "开始\r\nMiddle\r\n结束", writes[0]);
+                    if (bilingual)
+                        CollectionAssert.AreEqual(new[] { (1, 0, 7), (2, 7, 6), (3, 13, 5), (1, 20, 2), (3, 22, 4) }, spans);
+                    else
+                        CollectionAssert.AreEqual(new[] { (1, 0, 4), (2, 4, 6), (3, 10, 4) }, spans);
+                }
             }
         }
 

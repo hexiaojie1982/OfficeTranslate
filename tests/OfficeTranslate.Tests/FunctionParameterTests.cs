@@ -85,7 +85,7 @@ namespace OfficeTranslate.Tests
             }
             // Verify the exact request bytes, including the locally resolved language pair.
             CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(
-                @"{""model"":""qwen4"",""temperature"":0.1,""max_tokens"":256,""messages"":[{""role"":""system"",""content"":""你是专业翻译。将输入中的英语内容翻译成简体中文。译文正文必须使用简体中文书写。只输出译文，不解释，不添加标题；保留换行、编号和占位符。""},{""role"":""user"",""content"":""Hello""}]}"), handler.Bodies[0]);
+                @"{""model"":""qwen4"",""temperature"":0.1,""max_tokens"":256,""messages"":[{""role"":""system"",""content"":""你是专业翻译。将输入中的英语内容翻译成简体中文。按目标语言自然调整语序，保留换行和编号、型号、数字、单位、网址和代码。只输出完整译文，不解释，不附带原文或标题。""},{""role"":""user"",""content"":""Hello""}]}"), handler.Bodies[0]);
             CollectionAssert.AreEqual(Encoding.UTF8.GetBytes(
                 @"{""model"":""qwen4"",""messages"":[{""role"":""user"",""content"":""Hello""}],""stream"":true,""temperature"":0.2,""max_tokens"":512}"), handler.Bodies[1]);
             foreach (var bytes in handler.Bodies.Skip(2))

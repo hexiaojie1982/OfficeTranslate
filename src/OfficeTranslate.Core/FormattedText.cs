@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
-using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -34,108 +34,124 @@ namespace OfficeTranslate.Core
         {
             if (_runs.Count != 0 && _runs[_runs.Count - 1].End != Text.Length)
                 throw new InvalidOperationException("Incomplete character formatting.");
-            if (_runs.Count <= 1)
-                return await TranslateTextAsync(Text).ConfigureAwait(false);
-
-            Task<TranslationResult> TranslateTextAsync(string text) =>
-                context == null ? translate(text, token) : context.TranslateTextAsync(text, token);
-
-            var pieces = SplitRuns(context);
-            var cores = pieces.Select(p => p.Local == null ? p.Source.Trim() : string.Empty).ToArray();
-
-            var output = new StringBuilder();
-            var ends = new int[_runs.Count];
-            var results = new List<TranslationResult>();
-            TranslationResult[] group = Array.Empty<TranslationResult>();
-            var groupStart = 0;
-            for (var i = 0; i < pieces.Count; i++)
+            var result = await (context == null ? translate(Text, token) :
+                context.TranslateTextAsync(Text, token)).ConfigureAwait(false);
+            if (result.Changed && string.IsNullOrWhiteSpace(result.Text))
+                return TranslationResult.Unchanged(Text);
+            if (result.Changed && _runs.Count > 0)
             {
-                token.ThrowIfCancellationRequested();
-                var piece = pieces[i];
-                var source = piece.Source;
-                // Keep layout outside the model request, including spaces at style changes.
-                var core = cores[i];
-                if (piece.Local != null)
-                {
-                    output.Append(piece.Local);
-                    results.Add(TranslationResult.Translated(piece.Local));
-                }
-                else if (core.Length == 0) output.Append(source);
-                else
-                {
-                    if (i >= groupStart + group.Length)
-                    {
-                        groupStart = i;
-                        var count = context?.GroupSize(i, cores.Length, index => cores[index]) ?? 1;
-                        group = count == 1
-                            ? new[] { await TranslateTextAsync(core).ConfigureAwait(false) }
-                            : await context!.TranslateGroupAsync(cores.Skip(i).Take(count).ToArray(), token).ConfigureAwait(false);
-                    }
-                    var result = group[i - groupStart];
-                    if (result.Changed && string.IsNullOrWhiteSpace(result.Text))
-                        result = TranslationResult.Unchanged(core);
-                    results.Add(result);
-                    var leading = source.Length - source.TrimStart().Length;
-                    output.Append(source, 0, leading);
-                    output.Append(result.Changed ? result.Text.Trim() : core);
-                    var trailing = leading + core.Length;
-                    output.Append(source, trailing, source.Length - trailing);
-                }
-                ends[piece.Run] = output.Length;
+                result.Ranges = SplitRuns(result, context, false);
+                if (result.ChangedParagraphs != null && result.ChangedParagraphs.Any(changed => !changed))
+                    result.BilingualRanges = SplitRuns(result, context, true);
             }
-
-            return Combine(output.ToString(), results, ends);
+            return result;
         }
 
-        // Match before cutting at style boundaries. Only terms spanning a
-        // boundary need special handling. Keep ordinary runs on the normal path.
-        private List<(int Run, string Source, string? Local)> SplitRuns(TranslationClient.ContextTranslator? context)
+        private (int Start, int Length, int Run)[] SplitRuns(TranslationResult result,
+            TranslationClient.ContextTranslator? context, bool bilingual)
         {
-            var pieces = new List<(int Run, string Source, string? Local)>();
-            var matches = context?.MatchTerms(Text);
-            var run = 0;
-            var position = 0;
-            void AddUntil(int end, string? target = null)
+            var source = TranslationClient.ParagraphSeparators.Split(Text);
+            var target = TranslationClient.ParagraphSeparators.Split(result.Text);
+            if (source.Length != target.Length)
             {
-                var start = position;
-                var elements = target == null ? null : StringInfo.ParseCombiningCharacters(target);
-                var previous = 0;
-                while (position < end)
-                {
-                    var next = Math.Min(end, _runs[run].End);
-                    string? local = null;
-                    if (target != null && elements != null)
-                    {
-                        // Project each style onto the same fraction of the
-                        // replacement, without cutting a Unicode text element.
-                        var index = (int)Math.Round((double)(next - start) * elements.Length / (end - start));
-                        var boundary = index == elements.Length ? target.Length : elements[index];
-                        local = target.Substring(previous, boundary - previous);
-                        previous = boundary;
-                    }
-                    pieces.Add((run, Text.Substring(position, next - position), local));
-                    position = next;
-                    if (position == _runs[run].End) run++;
-                }
+                source = new[] { Text };
+                target = new[] { result.Text };
             }
-
-            if (matches != null)
+            var ranges = new List<(int Start, int Length, int Run)>();
+            var sourceStart = 0;
+            var targetStart = 0;
+            for (var i = 0; i < source.Length; i++)
             {
-                foreach (var match in matches.OrderBy(m => m.Key))
+                var include = !bilingual || (i % 2 == 0 ? result.ChangedParagraphs![i / 2] :
+                    targetStart > 0 && result.ChangedParagraphs![(i + 1) / 2]);
+                if (include)
                 {
-                    var end = match.Key + match.Value.Length;
-                    var containingRun = run;
-                    while (_runs[containingRun].End <= match.Key) containingRun++;
-                    if (end <= _runs[containingRun].End) continue;
-                    AddUntil(match.Key);
-                    AddUntil(end, match.Value.Target);
+                    var terms = context == null ? result.Glossary?.MatchTerms(source[i]) : context.MatchTerms(source[i]);
+                    MapParagraph(source[i], target[i], sourceStart, targetStart, terms, ranges);
+                    targetStart += target[i].Length;
                 }
+                sourceStart += source[i].Length;
             }
-            AddUntil(Text.Length);
-            return pieces;
+            return ranges.ToArray();
         }
 
-        internal static TranslationResult Combine(string text, List<TranslationResult> results, int[]? ends = null)
+        private void MapParagraph(string source, string target, int sourceStart, int targetStart,
+            Dictionary<int, (int Length, string Target)>? terms, List<(int Start, int Length, int Run)> ranges)
+        {
+            var from = StringInfo.ParseCombiningCharacters(source);
+            var to = StringInfo.ParseCombiningCharacters(target);
+            var styles = new int[from.Length];
+            var run = _runs.FindIndex(r => r.End > sourceStart);
+            for (var i = 0; i < from.Length; i++)
+            {
+                while (_runs[run].End <= sourceStart + from[i]) run++;
+                styles[i] = run;
+            }
+            var mapped = Enumerable.Repeat(-1, to.Length).ToArray();
+            if (source == target) mapped = styles;
+            else
+            {
+                var used = new bool[from.Length];
+                void Project(int[] left, int[] right)
+                {
+                    if (left.Length == 0) return;
+                    var previous = 0;
+                    for (var i = 0; i < left.Length; i++)
+                    {
+                        var end = (int)Math.Round((i + 1d) * right.Length / left.Length);
+                        while (previous < end) mapped[right[previous++]] = styles[left[i]];
+                    }
+                }
+
+                var anchors = new List<(int Start, int Length, string Value)>();
+                if (terms != null)
+                    anchors.AddRange(terms.Select(t => (t.Key, t.Value.Length, t.Value.Target)));
+                foreach (Match literal in TranslationClient.Literals.Matches(source))
+                    anchors.Add((literal.Index, literal.Length, literal.Value));
+
+                foreach (var anchor in anchors.OrderByDescending(a => a.Length + a.Value.Length))
+                {
+                    var name = source.Substring(anchor.Start, anchor.Length);
+                    var found = Regex.Matches(target, TextGlossary.Pattern(anchor.Value));
+                    if (found.Count != 1 || Regex.Matches(source, TextGlossary.Pattern(name),
+                        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant).Count != 1) continue;
+                    var left = Enumerable.Range(0, from.Length).Where(i =>
+                        from[i] >= anchor.Start && from[i] < anchor.Start + anchor.Length).ToArray();
+                    var right = Enumerable.Range(0, to.Length).Where(i =>
+                        to[i] >= found[0].Index && to[i] < found[0].Index + found[0].Length).ToArray();
+                    if (left.Any(i => used[i]) || right.Any(i => mapped[i] >= 0)) continue;
+                    Project(left, right);
+                    foreach (var i in left) used[i] = true;
+                }
+                Project(Enumerable.Range(0, from.Length).Where(i => !used[i]).ToArray(),
+                    Enumerable.Range(0, to.Length).Where(i => mapped[i] < 0).ToArray());
+                for (var i = 0; i < mapped.Length; i++)
+                {
+                    if (mapped[i] >= 0) continue;
+                    var next = i;
+                    while (next < mapped.Length && mapped[next] < 0) next++;
+                    var left = i > 0 ? mapped[i - 1] : next < mapped.Length ? mapped[next] : run;
+                    for (var j = i; j < next; j++)
+                        mapped[j] = next == mapped.Length || j - i + 1 <= next - j ? left : mapped[next];
+                    i = next - 1;
+                }
+            }
+            for (var i = 0; i < to.Length;)
+            {
+                var start = i++;
+                while (i < to.Length && mapped[i] == mapped[start]) i++;
+                var offset = targetStart + to[start];
+                var length = (i == to.Length ? target.Length : to[i]) - to[start];
+                if (ranges.Count > 0 && ranges.Last().Run == mapped[start])
+                {
+                    var previous = ranges.Last();
+                    ranges[ranges.Count - 1] = (previous.Start, previous.Length + length, previous.Run);
+                }
+                else ranges.Add((offset, length, mapped[start]));
+            }
+        }
+
+        internal static TranslationResult Combine(string text, List<TranslationResult> results)
         {
             var changed = results.Any(r => r.Changed);
             var review = results.Any(r => r.NeedsReview);
@@ -144,30 +160,32 @@ namespace OfficeTranslate.Core
                 results.All(r => r.SkippedNoSource), review,
                 results.Sum(r => r.FallbackTranslatedParagraphs),
                 results.Sum(r => r.FallbackReviewParagraphs),
-                results.Sum(r => r.PromptEchoReviews), ends);
+                results.Sum(r => r.PromptEchoReviews),
+                changed && results.Any(r => r.Partial || !r.Changed && r.NeedsReview));
         }
 
-        // The host can trim terminal paragraph marks or prepend the original.
-        // Only the final boundary is clipped, never redistributed by length.
-        public void Apply(TranslationResult result, int length, int offset = 0)
+        public void Apply(TranslationResult result, int length, int offset = 0, bool restoreSource = true)
         {
-            // Replacing a whole cell or shape also resets the bilingual original.
-            if (offset > 0 && result.RunEnds != null)
+            if (!result.Changed || _runs.Count == 0) return;
+            if (offset > 0 && restoreSource)
             {
-                var sourceStart = 0;
+                var start = 0;
                 foreach (var run in _runs)
                 {
-                    run.Apply(sourceStart, run.End - sourceStart);
-                    sourceStart = run.End;
+                    run.Apply(start, run.End - start);
+                    start = run.End;
                 }
             }
-
-            var start = 0;
-            for (var i = 0; i < _runs.Count && start < length; i++)
+            var ranges = offset > 0 ? result.BilingualRanges ?? result.Ranges : result.Ranges;
+            if (ranges == null)
             {
-                var end = Math.Min(length, result.RunEnds?[i] ?? length);
-                if (end > start) _runs[i].Apply(offset + start, end - start);
-                start = end;
+                if (length > 0) _runs[0].Apply(offset, length);
+                return;
+            }
+            foreach (var range in ranges)
+            {
+                var count = Math.Min(length - range.Start, range.Length);
+                if (count > 0) _runs[range.Run].Apply(offset + range.Start, count);
             }
         }
     }

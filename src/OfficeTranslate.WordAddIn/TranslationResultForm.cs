@@ -85,6 +85,8 @@ namespace OfficeTranslate.WordAddIn
                 details.Text += "\r\n\r\n" + string.Format(UiText.Get(uiLanguage, "SummaryPromptEcho"), summary.PromptEchoReviews);
             if (summary.TextUnchangedNeedsReview > 0)
                 details.Text += "\r\n\r\n" + string.Format(UiText.Get(uiLanguage, "SummaryReviewHint"), summary.TextUnchangedNeedsReview);
+            if (summary.TextTranslatedNeedsReview > 0)
+                details.Text += "\r\n\r\n" + string.Format(UiText.Get(uiLanguage, "SummarySoftHint"), summary.TextTranslatedNeedsReview);
             if (summary.TextPartiallyTranslated > 0)
                 details.Text += "\r\n\r\n" + string.Format(UiText.Get(uiLanguage, "SummaryPartialHint"), summary.TextPartiallyTranslated);
             if (summary.FallbackTranslatedParagraphs + summary.FallbackReviewParagraphs > 0)

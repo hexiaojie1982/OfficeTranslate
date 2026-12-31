@@ -54,9 +54,9 @@ namespace OfficeTranslate.Tests
             public readonly List<(int End, object Font)> Runs = new List<(int, object)>();
             public readonly List<(int Start, int End, object Font)> Applied = new List<(int, int, object)>();
 
-            private object Segment()
+            private object Segment(int? limit = null)
             {
-                int start = 0, end = End;
+                int start = 0, end = limit ?? End;
                 return Proxy("Range", call =>
                 {
                     switch (call.MethodName)
@@ -68,6 +68,8 @@ namespace OfficeTranslate.Tests
                         case "MoveEnd":
                             end = Runs.Count == 0 ? End : Runs.Find(run => run.End > start).End;
                             return 1;
+                        case "Collapse": start = end; return null;
+                        case "InsertAfter": Text = Text.Insert(end, (string)call.Args[0]); Appends++; return null;
                         case "get_End": return end;
                         case "get_Start": return start;
                         case "set_End": end = (int)call.Args[0]; return null;
@@ -76,7 +78,7 @@ namespace OfficeTranslate.Tests
                             Text = (string)call.Args[0] + Text.Substring(end);
                             Writes++;
                             return null;
-                        case "get_Duplicate": return Segment();
+                        case "get_Duplicate": return Segment(end);
                         case "get_Font": return Runs.Count == 0 ? Font : Runs.Find(run => run.End > start).Font;
                         case "set_Font":
                             Applied.Add((start, end, call.Args[0]));
@@ -113,6 +115,7 @@ namespace OfficeTranslate.Tests
                         case "set_Font": Font = call.Args[0]; return null;
                         case "get_ParagraphFormat": return Paragraph;
                         case "set_ParagraphFormat": Paragraph = call.Args[0]; return null;
+                        case "get_Information": return false;
                         case "get_StoryType": return Enum.Parse(OfficeType("WdStoryType"), IsTextFrame ? "wdTextFrameStory" : "wdMainTextStory");
                         case "InStory": return SameStory;
                         case "Collapse": return null;
@@ -162,8 +165,12 @@ namespace OfficeTranslate.Tests
             var content = (FormattedText)target.GetType().GetProperty("Content")!.GetValue(target)!;
             var index = 0;
             var result = await content.TranslateAsync((text, token) =>
-                Task.FromResult(TranslationResult.Translated(translations[index++])), CancellationToken.None);
-            Assert.AreEqual(translations.Length, index);
+            {
+                Assert.AreEqual(Source(target), text);
+                index++;
+                return Task.FromResult(TranslationResult.Translated(string.Concat(translations)));
+            }, CancellationToken.None);
+            Assert.AreEqual(1, index);
             WriteResult(target, result);
         }
         private static Type LoadService()
@@ -249,10 +256,37 @@ namespace OfficeTranslate.Tests
             Assert.AreEqual(3, range.Applied.Count);
             Assert.AreEqual((0, 3), (range.Applied[0].Start, range.Applied[0].End));
             Assert.AreSame(red, range.Applied[0].Font);
-            Assert.AreEqual((3, 8), (range.Applied[1].Start, range.Applied[1].End));
+            Assert.AreEqual((3, 6), (range.Applied[1].Start, range.Applied[1].End));
             Assert.AreSame(blue, range.Applied[1].Font);
-            Assert.AreEqual((8, 11), (range.Applied[2].Start, range.Applied[2].End));
+            Assert.AreEqual((6, 11), (range.Applied[2].Start, range.Applied[2].End));
             Assert.AreSame(green, range.Applied[2].Font);
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task BilingualAppendUsesLiveEndAndFailureWritesNothing(bool shape)
+        {
+            var range = new TextRange("AA-17 ready.\r");
+            var first = RunFont(255, 18f, -1, 0, 0, "Arial");
+            var last = RunFont(0, 12f, 0, 0, 0, "Calibri");
+            range.Runs.Add((5, first));
+            range.Runs.Add((12, last));
+            var target = Read(CreateService(shape ? new TextRange("") : range, shape, shape ? new[] { Shape(range) } : null))[0]!;
+            var content = (FormattedText)target.GetType().GetProperty("Content")!.GetValue(target)!;
+            WriteResult(target, TranslationResult.Unchanged(content.Text), true);
+            Assert.AreEqual(0, range.Appends + range.Writes);
+            var result = await content.TranslateAsync((text, token) =>
+                Task.FromResult(TranslationResult.Translated("就绪 AA-17")), CancellationToken.None);
+            WriteResult(target, result, true);
+            Assert.AreEqual(1, range.Appends);
+            Assert.AreEqual(0, range.Writes);
+            Assert.AreEqual("AA-17 ready.\r就绪 AA-17\r", range.Text);
+            Assert.AreEqual(2, range.Applied.Count);
+            Assert.AreEqual((13, 16), (range.Applied[0].Start, range.Applied[0].End));
+            Assert.AreSame(last, range.Applied[0].Font);
+            Assert.AreEqual((16, 21), (range.Applied[1].Start, range.Applied[1].End));
+            Assert.AreSame(first, range.Applied[1].Font);
         }
 
         [TestMethod]
@@ -267,11 +301,9 @@ namespace OfficeTranslate.Tests
 
             await TranslateRuns(targets[0]!, "好", "！");
 
-            Assert.AreEqual(2, range.Applied.Count);
-            Assert.AreEqual((0, 1), (range.Applied[0].Start, range.Applied[0].End));
-            Assert.AreSame(first, range.Applied[0].Font);
-            Assert.AreEqual((1, 3), (range.Applied[1].Start, range.Applied[1].End));
-            Assert.AreSame(last, range.Applied[1].Font);
+            Assert.AreEqual(1, range.Applied.Count);
+            Assert.AreEqual((0, 2), (range.Applied[0].Start, range.Applied[0].End));
+            Assert.AreSame(last, range.Applied[0].Font);
         }
 
         private static object RunFont(int color, float size, int bold, int italic, int underline, string name)

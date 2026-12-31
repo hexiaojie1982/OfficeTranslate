@@ -1,6 +1,11 @@
 using System;
 using System.Collections;
 using System.IO;
+using System.Linq;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using OfficeTranslate.Core;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Remoting.Messaging;
@@ -64,6 +69,102 @@ namespace OfficeTranslate.Tests
                 "../../../../../src/OfficeTranslate.PowerPointAddIn/bin/" + configuration + "/net48/OfficeTranslate.PowerPointAddIn.dll"));
             return Assembly.LoadFrom(path).GetType("OfficeTranslate.PowerPointAddIn.PowerPointTranslationService", true)!;
         }
+
+        [DataTestMethod]
+        [DataRow("slide", false)]
+        [DataRow("slide", true)]
+        [DataRow("text", true)]
+        [DataRow("table", true)]
+        [DataRow("body", false)]
+        [DataRow("failure", true)]
+        public async Task TextSelectionAndSlideUseOnlyConfirmedHeaderGroups(string mode, bool bilingual)
+        {
+            using (var pump = OfficeUiDispatcherTests.StartPumpingSta())
+            {
+                var writes = new List<string>();
+                var handler = new PromptEchoTests.Handler();
+                handler.Reply = prompt => mode == "failure" ? prompt :
+                    handler.Inputs.Last().Contains("OT_SEG") ? "标题⟦OT_SEG_01⟧内容" :
+                    handler.Inputs.Last() == "제목" ? "标题" : "内容";
+                using (var client = new TranslationClient(handler))
+                {
+                    var settings = PromptEchoTests.Settings();
+                    settings.BilingualMode = bilingual;
+                    var targets = await pump.Dispatcher.InvokeAsync(() =>
+                    {
+                        var rangeType = OfficeType("Selection").GetProperty("TextRange2")!.PropertyType;
+                        object Range(string text) => new OfficeProxy(rangeType, call =>
+                        {
+                            Assert.IsTrue(pump.Dispatcher.IsUiThread);
+                            if (call.MethodName == "get_Text") return text;
+                            if (call.MethodName == "get_Runs") return Range(text);
+                            if (call.MethodName == "set_Text")
+                            {
+                                writes.Add((string)call.Args[0]);
+                                return null;
+                            }
+                            return Unexpected(call);
+                        }).GetTransparentProxy();
+                        object Box(string text) => Proxy("Shape", call =>
+                        {
+                            if (call.MethodName == "get_Type") return Enum.Parse(OfficeType("Shape").GetProperty("Type")!.PropertyType, "msoTextBox");
+                            if (call.MethodName == "get_HasTable") return Tri(call, false);
+                            if (call.MethodName == "get_HasTextFrame") return Tri(call, true);
+                            if (call.MethodName == "get_TextFrame2" || call.MethodName == "get_TextFrame")
+                                return new OfficeProxy(((MethodInfo)call.MethodBase).ReturnType, frame =>
+                                    frame.MethodName == "get_HasText" ? Tri(frame, true) :
+                                    frame.MethodName == "get_TextRange" ? Range(text) : Unexpected(frame)).GetTransparentProxy();
+                            if (call.MethodName == "get_Tags") return Proxy("Tags", tag => "");
+                            return Unexpected(call);
+                        });
+                        var boxes = new[] { Box("제목"), Box("내용") };
+                        object Table() => Proxy("Table", call =>
+                        {
+                            if (call.MethodName == "get_FirstRow") return mode == "table";
+                            if (call.MethodName == "get_Rows" || call.MethodName == "get_Columns")
+                                return new OfficeProxy(((MethodInfo)call.MethodBase).ReturnType, _ =>
+                                    call.MethodName == "get_Rows" ? 1 : 2).GetTransparentProxy();
+                            if (call.MethodName == "Cell")
+                            {
+                                var box = boxes[(int)call.Args[1] - 1];
+                                return Proxy("Cell", cell => cell.MethodName == "get_Selected" ? true :
+                                    cell.MethodName == "get_Shape" ? box : Unexpected(cell));
+                            }
+                            return Unexpected(call);
+                        });
+                        object selection;
+                        if (mode == "text")
+                            selection = Proxy("Selection", call => call.MethodName == "get_Type" ?
+                                Enum.Parse(OfficeType("PpSelectionType"), "ppSelectionText") :
+                                call.MethodName == "get_TextRange2" ? Range("제목") : throw new COMException());
+                        else if (mode == "table" || mode == "body")
+                            selection = Selection("ppSelectionShapes", Proxy("Shape", call =>
+                                call.MethodName == "get_HasTable" ? Tri(call, true) :
+                                call.MethodName == "get_Table" ? Table() : Unexpected(call)));
+                        else selection = Selection("ppSelectionSlides", Slide(boxes));
+                        return (IList)Service.GetMethod("ReadSelection", BindingFlags.Instance | BindingFlags.NonPublic)!
+                            .Invoke(CreateService(selection), null)!;
+                    });
+                    var summary = new TranslationTaskSummary(targets.Count);
+                    var method = Service.GetMethod("TranslateTargetsAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
+                    await (Task)method.Invoke(null, new object[] { targets, client, settings, CancellationToken.None,
+                        new Action<string>(_ => { }), pump.Dispatcher, summary })!;
+                    if (mode == "failure")
+                    {
+                        Assert.AreEqual(0, writes.Count);
+                        Assert.AreEqual(2, summary.TextUnchangedNeedsReview);
+                        return;
+                    }
+                    var expected = new[] { (bilingual ? "제목\r" : "") + "标题", (bilingual ? "내용\r" : "") + "内容" };
+                    CollectionAssert.AreEqual(expected.Take(mode == "text" ? 1 : 2).ToArray(), writes);
+                    if (mode == "table") CollectionAssert.AreEqual(new[] { "제목\n⟦OT_SEG_01⟧\n내용" }, handler.Inputs);
+                    else CollectionAssert.AreEqual(new[] { "제목", "내용" }.Take(writes.Count).ToArray(), handler.Inputs);
+                }
+            }
+        }
+
+        private static object Tri(IMethodCallMessage call, bool value) =>
+            Enum.Parse(((MethodInfo)call.MethodBase).ReturnType, value ? "msoTrue" : "msoFalse");
 
         [TestMethod]
         public void SelectedSingleSlide_CollectsOnlyPictures()

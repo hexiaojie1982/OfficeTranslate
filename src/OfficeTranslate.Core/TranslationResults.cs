@@ -10,9 +10,9 @@ namespace OfficeTranslate.Core
     public sealed class TranslationResult
     {
         internal TranslationResult(string text, bool changed, bool fromCache, bool skippedNoSource, bool needsReview,
-            int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0, int[]? runEnds = null)
+            int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0, bool partial = false)
         {
-            RunEnds = runEnds;
+            Partial = partial;
             Text = text;
             Changed = changed;
             FromCache = fromCache;
@@ -23,7 +23,31 @@ namespace OfficeTranslate.Core
             PromptEchoReviews = promptEchoReviews;
         }
 
-        internal int[]? RunEnds { get; }
+        internal bool Partial { get; }
+        internal TextGlossary? Glossary { get; set; }
+        internal bool[]? ChangedParagraphs { get; set; }
+        internal (int Start, int Length, int Run)[]? Ranges { get; set; }
+        internal (int Start, int Length, int Run)[]? BilingualRanges { get; set; }
+
+        internal string BilingualText
+        {
+            get
+            {
+                if (ChangedParagraphs == null) return Text;
+                var parts = TranslationClient.ParagraphSeparators.Split(Text);
+                var output = new StringBuilder();
+                for (var i = 0; i < ChangedParagraphs.Length; i++)
+                {
+                    if (!ChangedParagraphs[i]) continue;
+                    if (output.Length > 0) output.Append(parts[2 * i - 1]);
+                    output.Append(parts[2 * i]);
+                }
+                return output.ToString();
+            }
+        }
+
+        internal static TranslationResult Same(string text) =>
+            new TranslationResult(text, false, false, false, false);
         public string Text { get; }
         public bool Changed { get; }
         public bool FromCache { get; }
@@ -35,7 +59,7 @@ namespace OfficeTranslate.Core
 
         internal static TranslationResult Translated(string text, bool needsReview = false,
             int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0) =>
-            new TranslationResult(text, true, false, false, needsReview, fallbackTranslatedParagraphs, fallbackReviewParagraphs, promptEchoReviews);
+            new TranslationResult(text, true, false, false, needsReview, fallbackTranslatedParagraphs, fallbackReviewParagraphs, promptEchoReviews, fallbackReviewParagraphs > 0);
 
         internal static TranslationResult Cached(string text) =>
             new TranslationResult(text, true, true, false, false);
@@ -44,7 +68,7 @@ namespace OfficeTranslate.Core
             new TranslationResult(text, false, false, true, false);
 
         internal static TranslationResult Unchanged(string text, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0) =>
-            new TranslationResult(text, false, false, false, true, 0, fallbackReviewParagraphs, promptEchoReviews);
+            new TranslationResult(text, false, false, false, true, 0, fallbackReviewParagraphs, promptEchoReviews, fallbackReviewParagraphs > 0);
     }
 
     public sealed class TextBlockFailure
@@ -81,6 +105,7 @@ namespace OfficeTranslate.Core
         public int OcrNoText { get; private set; }
         public int TextNeedsReview { get; private set; }
         public int TextUnchangedNeedsReview { get; private set; }
+        public int TextTranslatedNeedsReview { get; private set; }
         public int TextPartiallyTranslated { get; private set; }
         public int FallbackTranslatedParagraphs { get; private set; }
         public int PromptEchoReviews { get; private set; }
@@ -109,11 +134,15 @@ namespace OfficeTranslate.Core
                 else if (result.NeedsReview)
                 {
                     NeedsReview++; TextNeedsReview++;
-                    if (result.Changed) { Translated++; TextPartiallyTranslated++; }
+                    if (result.Changed)
+                    {
+                        Translated++;
+                        if (result.Partial) TextPartiallyTranslated++;
+                        else TextTranslatedNeedsReview++;
+                    }
                     else TextUnchangedNeedsReview++;
                 }
                 else if (result.Changed) Translated++;
-                else { NeedsReview++; TextNeedsReview++; TextUnchangedNeedsReview++; }
             }
         }
 

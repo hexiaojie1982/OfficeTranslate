@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
@@ -14,10 +15,11 @@ namespace OfficeTranslate.Tests
     [TestClass]
     public class PromptEchoTests
     {
-        private sealed class Handler : HttpMessageHandler
+        internal sealed class Handler : HttpMessageHandler
         {
             public readonly List<string> Inputs = new List<string>();
             public readonly List<string> Prompts = new List<string>();
+            public string Finish = "stop";
             public Func<string, string> Reply { get; set; } = prompt => prompt;
 
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -29,12 +31,12 @@ namespace OfficeTranslate.Tests
                 Prompts.Add(prompt);
                 Inputs.Add((string)((Dictionary<string, object>)messages[1])["content"]);
                 var answer = Reply(prompt);
-                var response = new { choices = new[] { new { message = new { content = answer }, finish_reason = "stop" } } };
+                var response = new { choices = new[] { new { message = new { content = answer }, finish_reason = Finish } } };
                 return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json.Serialize(response)) };
             }
         }
 
-        private static TranslationSettings Settings() => new TranslationSettings
+        internal static TranslationSettings Settings() => new TranslationSettings
         {
             Provider = ProviderKind.OpenAiCompatible,
             BaseUrl = "https://echo-test.invalid/v1",
@@ -92,12 +94,260 @@ namespace OfficeTranslate.Tests
                     shape.AddRun(3, (_, __) => { });
                     var result = await shape.TranslateAsync(Translate, CancellationToken.None, context);
                     Assert.AreEqual("Mobile", result.Text);
-                    CollectionAssert.AreEqual(new[] { 2, 6 }, result.RunEnds);
+                    CollectionAssert.AreEqual(new[] { 2, 6 }, result.Ranges!.Select(r => r.Start + r.Length).ToArray());
                     CollectionAssert.AreEqual(new[] { "Mobile\rModule", "Module", "Mobile", "Module" }, writes);
                     Assert.AreEqual(0, handler.Inputs.Count);
                 }
             }
             finally { File.Delete(path); }
+        }
+
+        [TestMethod]
+        public void TermsMatchLongestAtLatinBoundariesAndKeepRightHandEquals()
+        {
+            var terms = new TextGlossary("\uFEFFsource\ttarget\nTEST=旧名\ntest=>新名\nTEST KIT＝套件\nA -> B=C\n" +
+                "빛고리 → Luma Ring\n灯=Light\nbad,one,two\nbad\tone\ttwo");
+            Assert.AreEqual("新名", terms.TargetFor("TEST"));
+            Assert.AreEqual("新名", terms.TargetFor("Test"));
+            Assert.AreEqual("B=C", terms.TargetFor("A"));
+            Assert.IsNull(terms.TargetFor("bad"));
+            Assert.IsNull(terms.TargetFor("source"));
+            Assert.IsNull(terms.MatchTerms("LATEST TEST9 pre_TEST"));
+            var matches = terms.MatchTerms("TEST KIT, test 灯光 빛고리를")!;
+            CollectionAssert.AreEqual(new[] { "套件", "新名", "Light", "Luma Ring" },
+                matches.Values.Select(m => m.Target).ToArray());
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task WholeParagraphReordersModelsAndRemapsCachedStyles(bool useContext)
+        {
+            const string original = "AA-17 precedes BB-28.";
+            const string translated = "BB-28 在 AA-17 之后。";
+            var handler = new Handler { Reply = _ => translated };
+            var settings = Settings();
+            using (var client = new TranslationClient(handler))
+            {
+                var context = useContext ? new TranslationClient.ContextTranslator(client, settings) : null;
+                for (var pass = 0; pass < 2; pass++)
+                {
+                    var text = new FormattedText(original);
+                    var styles = new int[translated.Length];
+                    void Run(int end, int color) => text.AddRun(end, (start, length) =>
+                    {
+                        Assert.IsTrue(length > 0);
+                        for (var i = start; i < start + length; i++)
+                        {
+                            Assert.AreEqual(0, styles[i]);
+                            styles[i] = color;
+                        }
+                    });
+                    Run(5, 1 + pass);
+                    Run(15, 3);
+                    Run(20, 2 - pass);
+                    Run(original.Length, 3);
+                    var result = await text.TranslateAsync((s, t) => client.TranslateDetailedAsync(s, settings, t),
+                        CancellationToken.None, context);
+                    Assert.AreEqual(translated, result.Text);
+                    Assert.AreEqual(pass == 1, result.FromCache);
+                    text.Apply(result, translated.Length);
+                    Assert.IsTrue(styles.Take(5).All(c => c == 2 - pass));
+                    Assert.IsTrue(styles.Skip(8).Take(5).All(c => c == 1 + pass));
+                    Assert.IsTrue(styles.Skip(5).Take(3).Concat(styles.Skip(13)).All(c => c == 3));
+                }
+                CollectionAssert.AreEqual(new[] { original }, handler.Inputs);
+            }
+        }
+
+        [TestMethod]
+        public async Task ProportionalMappingNeverSplitsCombiningMarksOrSurrogatePairs()
+        {
+            var content = new FormattedText("abcdef");
+            var spans = new List<(int, int)>();
+            for (var i = 1; i <= 6; i++) content.AddRun(i, (start, length) => spans.Add((start, length)));
+            var result = await content.TranslateAsync((s, t) =>
+                Task.FromResult(TranslationResult.Translated("😀e\u0301")), CancellationToken.None);
+            content.Apply(result, result.Text.Length);
+            CollectionAssert.AreEqual(new[] { (0, 2), (2, 2) }, spans);
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task SplitKoreanNounAndParticleRemainVisibleAndMapToBothFonts(bool useContext)
+        {
+            const string original = "새 빛고리를 먼저 확인하세요.";
+            const string translated = "请先检查新的 Luma Ring。";
+            var handler = new Handler { Reply = _ => translated };
+            var settings = Settings();
+            settings.Glossary = "빛고리 → Luma Ring\n다른=Unused";
+            var content = new FormattedText(original);
+            var styles = new int[translated.Length];
+            void Run(int end, int style) => content.AddRun(end, (start, length) =>
+            {
+                for (int i = start; i < start + length; i++) styles[i] = style;
+            });
+            Run(2, 1);
+            Run(3, 2);
+            Run(5, 3);
+            Run(original.Length, 1);
+            using (var client = new TranslationClient(handler))
+            {
+                var context = useContext ? new TranslationClient.ContextTranslator(client, settings) : null;
+                var result = await content.TranslateAsync((s, t) => client.TranslateDetailedAsync(s, settings, t),
+                    CancellationToken.None, context);
+                Assert.AreEqual(translated, result.Text);
+                content.Apply(result, translated.Length);
+                CollectionAssert.AreEqual(new[] { 2, 2, 2, 3, 3, 3, 3, 3, 3 }, styles.Skip(7).Take(9).ToArray());
+                CollectionAssert.AreEqual(new[] { original }, handler.Inputs);
+                StringAssert.Contains(handler.Prompts.Single(), "빛고리 → Luma Ring");
+                Assert.IsFalse(handler.Prompts[0].Contains("Unused"));
+                Assert.IsFalse(handler.Prompts[0].Contains("OT_KEEP"));
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("请核对。")]
+        [DataRow("新名 is ready.")]
+        [DataRow("请核对新名⟦OT_KEEP_9999⟧。")]
+        [DataRow("请核对新名。", "length")]
+        public async Task FailedTermOrTruncationIsAtomicAndNeverCached(string reply, string finish = "stop")
+        {
+            const string source = "  TEST is ready.  ";
+            var handler = new Handler { Reply = _ => reply, Finish = finish };
+            var settings = Settings();
+            settings.Glossary = "TEST=新名";
+            using (var client = new TranslationClient(handler))
+            {
+                for (var i = 0; i < 2; i++)
+                {
+                    var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                    Assert.AreEqual(source, result.Text);
+                    Assert.IsTrue(result.NeedsReview);
+                    Assert.IsFalse(result.Changed || result.FromCache);
+                }
+                CollectionAssert.AreEqual(Enumerable.Repeat(source, 4).ToArray(), handler.Inputs);
+                Assert.IsTrue(handler.Prompts.All(p => p.Contains("TEST → 新名")));
+            }
+        }
+
+        [TestMethod]
+        public async Task LocalTermsAndUnmatchedLatinWordsUseOnlyRelevantPairs()
+        {
+            var settings = Settings();
+            settings.Glossary = "TEST=旧名\ntest=新名\nA -> B\nB => C";
+            var handler = new Handler { Reply = _ => "请检查 A 和 B。" };
+            using (var client = new TranslationClient(handler))
+            {
+                Assert.AreEqual(" \t新名  ", await client.TranslateAsync(" \tTest  ", settings, CancellationToken.None));
+                Assert.AreEqual(0, handler.Inputs.Count);
+                Assert.AreEqual("请检查 B 和 C。", await client.TranslateAsync("Check A and B.", settings, CancellationToken.None));
+                handler.Reply = _ => "最新版本就绪。";
+                Assert.AreEqual("最新版本就绪。", await client.TranslateAsync("LATEST is ready.", settings, CancellationToken.None));
+                Assert.IsFalse(handler.Prompts.Last().Contains("新名"));
+                Assert.IsFalse(handler.Prompts.Last().Contains("术语表"));
+            }
+        }
+
+        [TestMethod]
+        public async Task ModelAndUnitsMayMoveButMustKeepSpellingAndSpacing()
+        {
+            const string source = "At 12.5 V, QX-47B supplies 30 mA for 8 ms.";
+            const string output = "QX-47B 在 12.5 V 下持续 8 ms 输出 30 mA。";
+            var handler = new Handler { Reply = _ => output };
+            using (var client = new TranslationClient(handler))
+            {
+                var settings = Settings();
+                var identifier = await client.TranslateDetailedAsync("QX-47B", settings, CancellationToken.None);
+                Assert.IsFalse(identifier.Changed || identifier.NeedsReview);
+                var summary = new TranslationTaskSummary(1);
+                summary.Record(identifier);
+                Assert.AreEqual(0, summary.NeedsReview);
+                Assert.AreEqual(0, handler.Inputs.Count);
+                Assert.AreEqual(output, await client.TranslateAsync(source, settings, CancellationToken.None));
+                Assert.AreEqual(1, handler.Inputs.Count);
+                handler.Reply = _ => output.Replace("30 mA", "30mA");
+                var invalid = await client.TranslateDetailedAsync(source + " ", settings, CancellationToken.None);
+                Assert.IsFalse(invalid.Changed);
+                Assert.AreEqual(3, handler.Inputs.Count);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("Translation: the lamp is ready.", "Translation: 灯已就绪。", "Translation: 灯已就绪。")]
+        [DataRow("Translation: the lamp is ready.", "灯已就绪。", "Translation: 灯已就绪。")]
+        [DataRow("the lamp is ready.", "Translation: 灯已就绪。", "灯已就绪。")]
+        [DataRow("Translation: the lamp is ready.", "翻译结果：译文：灯已就绪。", "译文：灯已就绪。")]
+        [DataRow("Translation: the lamp is ready.", "译文：灯已就绪。", "译文：灯已就绪。")]
+        [DataRow("The label reads: ready.", "标签为：就绪。", "标签为：就绪。")]
+        [DataRow("“The lamp is ready.”", "“灯已就绪。”", "“灯已就绪。”")]
+        public async Task SourceLabelsAndQuotesSurvive(string source, string output, string expected)
+        {
+            var handler = new Handler { Reply = _ => output };
+            using (var client = new TranslationClient(handler))
+            {
+                Assert.AreEqual(expected, await client.TranslateAsync(source, Settings(), CancellationToken.None));
+                Assert.AreEqual(1, handler.Inputs.Count);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task SoftWarningsWriteWholeResultWithoutRetryOrCache(bool length)
+        {
+            var output = length ? string.Concat(Enumerable.Range(0, 450).Select(i => (char)(0x4e00 + i) + "灯")) :
+                "灯已就绪。장비의 상태를 확인합니다.";
+            var handler = new Handler { Reply = _ => output };
+            var settings = Settings();
+            settings.SourceLanguage = "韩语";
+            using (var client = new TranslationClient(handler))
+            {
+                for (var i = 1; i <= 2; i++)
+                {
+                    var result = await client.TranslateDetailedAsync("장비의 상태를 확인합니다.", settings, CancellationToken.None);
+                    Assert.AreEqual(output, result.Text);
+                    Assert.IsTrue(result.Changed && result.NeedsReview && !result.FromCache);
+                    var summary = new TranslationTaskSummary(1);
+                    summary.Record(result);
+                    Assert.AreEqual(1, summary.TextTranslatedNeedsReview);
+                    Assert.AreEqual(0, summary.TextPartiallyTranslated);
+                    Assert.AreEqual(i, handler.Inputs.Count);
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task RepeatedAnchorsUseProportionalFallbackAndNeverDuplicateCharacters()
+        {
+            var content = new FormattedText("AA-17 AA-17");
+            var spans = new List<(int, int)>();
+            content.AddRun(5, (start, length) => spans.Add((start, length)));
+            content.AddRun(11, (start, length) => spans.Add((start, length)));
+            var result = await content.TranslateAsync((s, t) =>
+                Task.FromResult(TranslationResult.Translated("AA-17与AA-17。")), CancellationToken.None);
+            content.Apply(result, result.Text.Length);
+            CollectionAssert.AreEqual(new[] { (0, 5), (5, 7) }, spans);
+        }
+
+        [TestMethod]
+        public async Task OversizedParagraphFailureRollsBackAllFragments()
+        {
+            var source = new string('가', 499) + "😀" + "종료";
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count == 1 ? "已处理全部测试数据并完成检查。" : "请翻译以下内容";
+            var settings = Settings();
+            settings.MaxCharactersPerChunk = 500;
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                Assert.AreEqual(source, result.Text);
+                Assert.IsFalse(result.Changed);
+                Assert.IsTrue(result.NeedsReview);
+                Assert.AreEqual(1, result.PromptEchoReviews);
+                CollectionAssert.AreEqual(new[] { new string('가', 499), "😀종료", "😀종료" }, handler.Inputs);
+            }
         }
 
         [TestMethod]
@@ -134,6 +384,27 @@ namespace OfficeTranslate.Tests
         }
 
         [TestMethod]
+        public void HeaderGroupsRequireSameRegionAndContinuousColumns()
+        {
+            var region = new object();
+            var other = new object();
+            var positions = new[] { new HeaderPosition(region, 1), new HeaderPosition(region, 2),
+                new HeaderPosition(region, 4), new HeaderPosition(other, 5), default, default };
+            using (var client = new TranslationClient(new Handler()))
+            {
+                var context = new TranslationClient.ContextTranslator(client, Settings());
+                int Size(int start) => context.GroupSize(start, positions.Length, _ => "제목",
+                    i => positions[i].Follows(positions[i - 1]));
+                CollectionAssert.AreEqual(new[] { 2, 1, 1, 1, 1, 1 }, Enumerable.Range(0, positions.Length).Select(Size).ToArray());
+                Assert.AreEqual(1, context.GroupSize(0, 2, _ => "Ready."));
+                Assert.AreEqual(1, context.GroupSize(0, 2, _ => "Ready\nnow"));
+                Assert.AreEqual(6, context.GroupSize(0, 6, i => new string('가', i == 0 ? 15 : 16)));
+                Assert.AreEqual(5, context.GroupSize(0, 6, _ => new string('가', 16)));
+                Assert.AreEqual(1, context.GroupSize(0, 2, _ => new string('가', 20)));
+            }
+        }
+
+        [TestMethod]
         public async Task RejectsAddedQuestionInTechnicalLabelAndRetriesOnlyThatPart()
         {
             var replies = new Queue<string>(new[] {
@@ -144,7 +415,8 @@ namespace OfficeTranslate.Tests
             using (var client = new TranslationClient(handler))
             {
                 var context = new TranslationClient.ContextTranslator(client, settings);
-                var result = await context.TranslateTextAsync("DRAM 억 Gb\r용량", CancellationToken.None);
+                var labels = await context.TranslateGroupAsync(new[] { "DRAM 억 Gb", "용량" }, CancellationToken.None);
+                var result = FormattedText.Combine(string.Join("\r", labels.Select(r => r.Text)), labels.ToList());
                 Assert.AreEqual("DRAM 亿 Gb\r容量", result.Text);
                 Assert.AreEqual(2, handler.Inputs.Count);
                 Assert.IsFalse(result.NeedsReview);
@@ -154,7 +426,7 @@ namespace OfficeTranslate.Tests
         [TestMethod]
         public async Task MergedKoreanRunsKeepFormattingAndLocalDefenses()
         {
-            var handler = new Handler { Reply = _ => "译文：DRAM 亿 Gb\n⟦OT_SEG_01⟧\n翻译结果：容量" };
+            var handler = new Handler { Reply = _ => "译文： DRAM 亿 Gb 容量 123 ※Module" };
             var settings = Settings();
             settings.Glossary = "모듈=Module";
             var runs = new[] { " DRAM 억 Gb ", "용량", " 123 ", "※", "모듈" };
@@ -168,18 +440,21 @@ namespace OfficeTranslate.Tests
                 var context = new TranslationClient.ContextTranslator(client, settings);
                 var result = await content.TranslateAsync((text, token) =>
                     client.TranslateDetailedAsync(text, settings, token), CancellationToken.None, context);
-                Assert.AreEqual(" DRAM 亿 Gb 容量 123 ※Module", result.Text);
+                Assert.AreEqual("DRAM 亿 Gb 容量 123 ※Module", result.Text);
                 Assert.IsFalse(result.NeedsReview);
                 content.Apply(result, result.Text.Length);
-                CollectionAssert.AreEqual(new[] { (0, 11), (11, 2), (13, 5), (18, 1), (19, 6) }, spans);
-                CollectionAssert.AreEqual(new[] { "DRAM 억 Gb\n⟦OT_SEG_01⟧\n용량" }, handler.Inputs);
-                AssertPair(handler.Prompts[0], "韩语", "简体中文");
-                StringAssert.Contains(handler.Prompts[0], "⟦OT_SEG_01⟧");
+                Assert.AreEqual(result.Text.Length, spans.Sum(r => r.Item2));
+                Assert.AreEqual(5, spans.Count);
+                CollectionAssert.AreEqual(new[] { content.Text }, handler.Inputs);
+                AssertPair(handler.Prompts[0], "英语", "简体中文");
+                Assert.IsFalse(handler.Prompts[0].Contains("⟦OT_SEG_01⟧"));
             }
         }
 
         [DataTestMethod]
         [DataRow("标题和内容")]
+        [DataRow("标题⟦OT_SEG_01⟧内容⟦OT_SEG_01⟧内容")]
+        [DataRow("标题⟦OT_SEG_02⟧内容⟦OT_SEG_01⟧其他")]
         [DataRow("标题⟦OT_SEG_02⟧内容")]
         [DataRow("标题⟦OT_SEG_01⟧内容⟦OT_SEG_02⟧多余")]
         [DataRow("标题⟦OT_SEG_01⟧")]
@@ -198,10 +473,29 @@ namespace OfficeTranslate.Tests
         }
 
         [TestMethod]
+        public async Task TruncatedLabelGroupRetriesEachTargetIndependently()
+        {
+            var handler = new Handler { Finish = "length" };
+            handler.Reply = _ =>
+            {
+                if (handler.Inputs.Count == 1) return "标题⟦OT_SEG_01⟧内容";
+                handler.Finish = "stop";
+                return handler.Inputs.Count == 2 ? "标题" : "内容";
+            };
+            using (var client = new TranslationClient(handler))
+            {
+                var context = new TranslationClient.ContextTranslator(client, Settings());
+                var result = await context.TranslateGroupAsync(new[] { "제목", "내용" }, CancellationToken.None);
+                CollectionAssert.AreEqual(new[] { "标题", "内容" }, result.Select(r => r.Text).ToArray());
+                CollectionAssert.AreEqual(new[] { "제목\n⟦OT_SEG_01⟧\n내용", "제목", "내용" }, handler.Inputs);
+            }
+        }
+
+        [TestMethod]
         public async Task ContextRetriesOnlyEchoAndRestoresInlineGlossaryAndTrailingNote()
         {
             var replies = new Queue<string>(new[] {
-                "请翻译以下内容⟦OT_SEG_01⟧请检查⟦OT_KEEP_0001⟧⟦OT_SEG_02⟧용량 (容量)", "请翻译以下内容" });
+                "请翻译以下内容⟦OT_SEG_01⟧请检查Module⟦OT_SEG_02⟧용량 (容量)", "请翻译以下内容" });
             var handler = new Handler { Reply = _ => replies.Dequeue() };
             var settings = Settings();
             settings.Glossary = "모듈=Module";
@@ -215,14 +509,14 @@ namespace OfficeTranslate.Tests
                 Assert.AreEqual("请检查Module", results[1].Text);
                 Assert.AreEqual("용량", results[2].Text);
                 Assert.IsFalse(results[1].NeedsReview || results[2].NeedsReview);
-                CollectionAssert.AreEqual(new[] { "제목\n⟦OT_SEG_01⟧\n⟦OT_KEEP_0001⟧ 확인\n⟦OT_SEG_02⟧\n용량", "제목" }, handler.Inputs);
+                CollectionAssert.AreEqual(new[] { "제목\n⟦OT_SEG_01⟧\n모듈 확인\n⟦OT_SEG_02⟧\n용량", "제목" }, handler.Inputs);
             }
         }
 
         [TestMethod]
         public async Task SelectedParagraphsKeepOriginalBreaksAndLongTextUsesSingleRequest()
         {
-            var replies = new Queue<string>(new[] { "标题⟦OT_SEG_01⟧内容", "长段落", "容量⟦OT_SEG_01⟧数量" });
+            var replies = new Queue<string>(new[] { "标题\r\n内容", "长段落\n容量\r数量" });
             var handler = new Handler { Reply = _ => replies.Dequeue() };
             var settings = Settings();
             settings.SourceLanguage = "韩语";
@@ -236,7 +530,7 @@ namespace OfficeTranslate.Tests
                 var result = await content.TranslateAsync((value, token) =>
                     client.TranslateDetailedAsync(value, settings, token), CancellationToken.None, context);
                 Assert.AreEqual("标题\r\n内容\v123\r长段落\n容量\r数量", result.Text);
-                CollectionAssert.AreEqual(new[] { "제목\n⟦OT_SEG_01⟧\n내용", longText, "용량\n⟦OT_SEG_01⟧\n수량" }, handler.Inputs);
+                CollectionAssert.AreEqual(new[] { "제목\r\n내용", longText + "\n용량\r수량" }, handler.Inputs);
             }
         }
 
@@ -252,11 +546,14 @@ namespace OfficeTranslate.Tests
                 var context = new TranslationClient.ContextTranslator(client, settings);
                 Task<TranslationResult> Translate(string text, CancellationToken token) =>
                     client.TranslateDetailedAsync(text, settings, token);
-                var word = new[] { new WordTextTarget("제목", writes.Add), new WordTextTarget("내용", writes.Add) };
+                var region = new object();
+                var word = new[] {
+                    new WordTextTarget(new FormattedText("제목"), r => writes.Add(r.Text), new HeaderPosition(region, 1)),
+                    new WordTextTarget(new FormattedText("내용"), r => writes.Add(r.Text), new HeaderPosition(region, 2)) };
                 await WordTextTranslation.RunAsync(word, settings, new TranslationTaskSummary(2), 0, Translate,
                     CancellationToken.None, _ => { }, pump.Dispatcher, (key, current, total) => key, context);
-                var cells = new[] { new ExcelTextTarget("제목", (value, _) => writes.Add(value)),
-                    new ExcelTextTarget("내용", (value, _) => writes.Add(value)) };
+                var cells = new[] { new ExcelTextTarget("제목", (value, _) => writes.Add(value), header: new HeaderPosition(region, 1)),
+                    new ExcelTextTarget("내용", (value, _) => writes.Add(value), header: new HeaderPosition(region, 2)) };
                 await ExcelTextTranslation.RunAsync(cells, settings, new TranslationTaskSummary(2), Translate,
                     CancellationToken.None, _ => { }, pump.Dispatcher, context);
                 CollectionAssert.AreEqual(new[] { "标题", "详细内容", "标题", "详细内容" }, writes);
@@ -297,14 +594,14 @@ namespace OfficeTranslate.Tests
                 var result = await client.TranslateDetailedAsync("이 " + source + "을 확인하세요.", settings, CancellationToken.None);
                 Assert.AreEqual("请检查" + target + "。", result.Text);
                 Assert.IsFalse(result.NeedsReview);
-                CollectionAssert.AreEqual(new[] { "이 ⟦OT_KEEP_0001⟧을 확인하세요." }, handler.Inputs);
+                CollectionAssert.AreEqual(new[] { "이 " + source + "을 확인하세요." }, handler.Inputs);
             }
         }
 
         [TestMethod]
         public async Task GlossaryTermsKeepParagraphSeparatorsAndFormattedRunLengths()
         {
-            var handler = new Handler { Reply = _ => "译文：请检查⟦OT_KEEP_0001⟧和⟦OT_KEEP_0002⟧。" };
+            var handler = new Handler { Reply = _ => "译文：请检查Module和Module。" };
             var settings = Settings();
             settings.Glossary = "모바일=Mobile\n모듈=Module";
             const string heading = " 모바일\r\n모듈\v";
@@ -337,8 +634,8 @@ namespace OfficeTranslate.Tests
                 for (var run = 1; run <= 2; run++)
                 {
                     var result = await client.TranslateDetailedAsync("모바일 모듈을 확인하세요.", settings, CancellationToken.None);
-                    Assert.AreEqual("Mobile Module을 확인하세요.", result.Text);
-                    Assert.IsTrue(result.Changed && result.NeedsReview);
+                    Assert.AreEqual("모바일 모듈을 확인하세요.", result.Text);
+                    Assert.IsTrue(!result.Changed && result.NeedsReview);
                     Assert.IsFalse(result.FromCache);
                     Assert.AreEqual(1, result.PromptEchoReviews);
                     Assert.AreEqual(run * 2, handler.Inputs.Count);
@@ -370,7 +667,7 @@ namespace OfficeTranslate.Tests
         {
             var handler = new Handler();
             handler.Reply = prompt => handler.Inputs.Count == 1 ? prompt :
-                handler.Inputs.Count == 2 ? "译文：我" : "OK（好的）";
+                "译文：我  123%\t好";
             var content = new FormattedText("I  123%\tOK");
             var spans = new List<(int, int)>();
             foreach (var end in new[] { 3, 8, 10 })
@@ -381,12 +678,12 @@ namespace OfficeTranslate.Tests
                 var settings = Settings();
                 var result = await content.TranslateAsync((text, token) =>
                     client.TranslateDetailedAsync(text, settings, token), CancellationToken.None);
-                CollectionAssert.AreEqual(new[] { "I", "I", "OK" }, handler.Inputs);
-                Assert.AreEqual("我  123%\tOK", result.Text);
+                CollectionAssert.AreEqual(new[] { content.Text, content.Text }, handler.Inputs);
+                Assert.AreEqual("我  123%\t好", result.Text);
                 Assert.IsTrue(result.Changed);
                 Assert.IsFalse(result.NeedsReview);
                 content.Apply(result, result.Text.Length);
-                CollectionAssert.AreEqual(new[] { (0, 3), (3, 5), (8, 2) }, spans);
+                CollectionAssert.AreEqual(new[] { (0, 2), (2, 5), (7, 2) }, spans);
             }
         }
 
@@ -403,8 +700,9 @@ namespace OfficeTranslate.Tests
                 handler.Reply = prompt => handler.Inputs.Count <= 2 ? prompt : "去";
                 var result = await content.TranslateAsync((text, token) =>
                     client.TranslateDetailedAsync(text, settings, token), CancellationToken.None);
-                Assert.AreEqual("I 去", result.Text);
-                Assert.IsTrue(result.Changed);
+                Assert.AreEqual("I go", result.Text);
+                Assert.IsFalse(result.Changed);
+                Assert.AreEqual(2, handler.Inputs.Count);
                 Assert.IsTrue(result.NeedsReview);
                 Assert.AreEqual(1, result.PromptEchoReviews);
             }
@@ -483,7 +781,7 @@ namespace OfficeTranslate.Tests
 
         [DataTestMethod]
         [DataRow("Go", "开始")]
-        [DataRow("Part 2", "第二部分")]
+        [DataRow("Part 2", "第2部分")]
         [DataRow("It's ready.", "准备好了。")]
         [DataRow("Please wait.", "请稍等。")]
         [DataRow("Please translate this sentence.", "请翻译这句话。")]
@@ -507,7 +805,7 @@ namespace OfficeTranslate.Tests
         [DataRow("W/Bond", "  W/Bond (金线键合)  ", "W/Bond")]
         [DataRow("TEST", "用户提供原文为“TEST” 翻译结果：测试", "测试")]
         [DataRow("TEST", "用户提供的原文是：TEST\n译文: 测试", "测试")]
-        [DataRow("Translation: TEST", "用户提供原文为“Translation: TEST” 翻译结果：测试", "测试")]
+        [DataRow("Translation: TEST", "用户提供原文为“Translation: TEST” 翻译结果：测试", "Translation: 测试")]
         [DataRow("TEST", "原文：TEST 译文：测试", "测试")]
         [DataRow("TEST", "翻译结果：测试", "测试")]
         [DataRow("TEST", "译文: 测试", "测试")]
