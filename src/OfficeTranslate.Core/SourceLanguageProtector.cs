@@ -53,23 +53,33 @@ namespace OfficeTranslate.Core
             var output = TranslationClient.ParagraphSeparators.Split(candidate);
             if (source.Length != output.Length) return false;
             var paragraph = 0;
-            var remaining = output[0];
+            var literals = new List<(int Paragraph, string Value)>();
             foreach (var segment in _segments)
             {
                 if (TranslationClient.ParagraphSeparators.IsMatch(segment.Value))
                 {
                     if (paragraph + 1 >= output.Length || output[paragraph + 1] != segment.Value) return false;
                     paragraph += 2;
-                    remaining = output[paragraph];
-                    continue;
                 }
-                var index = remaining.IndexOf(segment.Value, StringComparison.Ordinal);
-                if (index < 0) return false;
-                remaining = remaining.Remove(index, segment.Value.Length).Insert(index, new string('\0', segment.Value.Length));
-                output[paragraph] = remaining;
+                else literals.Add((paragraph, segment.Value));
             }
-            return !_segments.Any(s => !TranslationClient.ParagraphSeparators.IsMatch(s.Value) &&
-                output.Any(p => p.Contains(s.Value)));
+            var used = output.Select(p => new bool[p.Length]).ToArray();
+            foreach (var group in literals.GroupBy(p => p.Value).OrderByDescending(g => g.Key.Length))
+            {
+                var pattern = TextGlossary.Pattern(group.Key);
+                for (var i = 0; i < output.Length; i += 2)
+                {
+                    var count = 0;
+                    foreach (Match match in Regex.Matches(output[i], pattern))
+                    {
+                        if (used[i].Skip(match.Index).Take(match.Length).Any(taken => taken)) continue;
+                        for (var j = match.Index; j < match.Index + match.Length; j++) used[i][j] = true;
+                        count++;
+                    }
+                    if (count != group.Count(p => p.Paragraph == i)) return false;
+                }
+            }
+            return true;
         }
 
         internal IReadOnlyList<ProtectedTranslationPart> GetParts()

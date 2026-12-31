@@ -59,6 +59,17 @@ namespace OfficeTranslate.Tests
         }
 
         [TestMethod]
+        public void ProtectedLiteralsRequireWholeSpellingAndPerParagraphCounts()
+        {
+            var part = SourceLanguageProtector.Protect("用API启动\r用APIX和API启动", "简体中文");
+            Assert.IsTrue(part.PreservesProtectedSegmentsInOrder("Start API.\rStart APIX, then API."));
+            Assert.IsFalse(part.PreservesProtectedSegmentsInOrder("Start APIX.\rStart APIX, then API."));
+            Assert.IsFalse(part.PreservesProtectedSegmentsInOrder("Start API, API.\rStart APIX."));
+            Assert.IsFalse(part.PreservesProtectedSegmentsInOrder("Start API.\rStart APIX, then API and API."));
+            Assert.IsFalse(part.PreservesProtectedSegmentsInOrder("Start API.\rStart APIX, then API_2."));
+        }
+
+        [TestMethod]
         public void PreservesProtectedSegmentsInOrder_DetectsReorderAndLoss()
         {
             var protectedText = SourceLanguageProtector.Protect("使用API和SDK开发", "简体中文");

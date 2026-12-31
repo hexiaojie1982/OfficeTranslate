@@ -79,17 +79,13 @@ namespace OfficeTranslate.Core
             var glossary = new TextGlossary(settings.Glossary);
             if (TranslationSessionCache.TryGet(cacheKey, out var cached))
             {
-                var hit = TranslationResult.Cached(cached);
+                var hit = TranslationResult.Cached(cached, cached != text);
                 hit.Glossary = glossary;
-                var source = ParagraphSeparators.Split(text);
-                var target = ParagraphSeparators.Split(cached);
-                hit.ChangedParagraphs = source.Where((_, i) => i % 2 == 0)
-                    .Select((value, i) => value != target[2 * i]).ToArray();
+                hit.AlignParagraphs(text);
                 return hit;
             }
 
             var results = new List<TranslationResult>();
-            var changedParagraphs = new List<bool>();
             var hasMultipleParagraphs = ParagraphSeparators.IsMatch(text);
             foreach (var chunk in SplitTranslatableRuns(text, settings, glossary))
             {
@@ -115,13 +111,11 @@ namespace OfficeTranslate.Core
                 if (pieces.Length > 1 && fragments.Any(r => !r.Changed && r.NeedsReview))
                     result = TranslationResult.Unchanged(chunk.Text, promptEchoReviews: fragments.Sum(r => r.PromptEchoReviews));
                 results.Add(result);
-                if (result.ChangedParagraphs != null) changedParagraphs.AddRange(result.ChangedParagraphs);
-                else if (!ParagraphSeparators.IsMatch(chunk.Text)) changedParagraphs.Add(result.Changed);
             }
             var completed = FormattedText.Combine(string.Concat(results.Select(r => r.Text)), results);
-            completed.ChangedParagraphs = changedParagraphs.ToArray();
+            completed.AlignParagraphs(text);
             completed.Glossary = glossary;
-            if (completed.Changed && !completed.NeedsReview)
+            if (!completed.NeedsReview && (completed.Changed || results.Any(r => r.CacheableSame)))
                 TranslationSessionCache.Store(cacheKey, completed.Text);
             return completed;
         }
@@ -134,9 +128,7 @@ namespace OfficeTranslate.Core
                 if (i > 0) output.Append(sources[2 * i - 1]);
                 output.Append(results[i].Text);
             }
-            var result = FormattedText.Combine(output.ToString(), results);
-            result.ChangedParagraphs = results.Select(r => r.Changed).ToArray();
-            return result;
+            return FormattedText.Combine(output.ToString(), results);
         }
 
         public async Task<IReadOnlyList<string>> GetModelsAsync(TranslationSettings settings, CancellationToken cancellationToken)
@@ -365,70 +357,95 @@ namespace OfficeTranslate.Core
             var replacements = new List<(int Start, int Length, string Value)>();
             var pairs = part.Pairs.GroupBy(p => p.Source, StringComparer.OrdinalIgnoreCase)
                 .Select(g => (Source: g.Key, Target: g.First().Target, Count: g.Count())).ToArray();
+            var required = pairs.GroupBy(p => p.Target).ToDictionary(g => g.Key, g => g.Sum(p => p.Count));
+            var remaining = new Dictionary<string, int>(required);
+            var available = pairs.ToDictionary(p => p.Source, p => p.Count, StringComparer.OrdinalIgnoreCase);
             var used = new bool[candidate.Length];
             foreach (Match literal in Literals.Matches(candidate))
                 if (IsIdentifier(literal.Value) && !pairs.Any(p => p.Target == literal.Value ||
                     p.Source.Equals(literal.Value, StringComparison.OrdinalIgnoreCase)))
                     for (var i = literal.Index; i < literal.Index + literal.Length; i++) used[i] = true;
-            bool Reserve(Match match, string value)
-            {
-                if (used.Skip(match.Index).Take(match.Length).Any(x => x)) return false;
-                for (var i = match.Index; i < match.Index + match.Length; i++) used[i] = true;
-                replacements.Add((match.Index, match.Length, value));
-                return true;
-            }
 
-            // Reserve explicit translations before considering any untranslated source.
-            var missing = new Dictionary<string, int>();
-            if (pairs.GroupBy(p => p.Target).Any(g => g.Count() > 1)) return null;
-            foreach (var pair in pairs.OrderByDescending(p => p.Target.Length))
-            {
-                var matches = Regex.Matches(candidate, TextGlossary.Pattern(pair.Target));
-                var count = pair.Count;
-                foreach (Match match in matches)
-                    if (Reserve(match, pair.Target)) count--;
-                if (count < 0) return null;
-                missing[pair.Source] = count;
-            }
-            var invalid = false;
-            foreach (var pair in pairs.OrderByDescending(p => p.Source.Length))
-            {
-                var matches = Regex.Matches(candidate, TextGlossary.Pattern(pair.Source),
-                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-                foreach (Match match in matches)
+            // Allocate spans only on the original reply. A spelling can play both roles
+            // in a chain, but each occurrence can satisfy just one target quota.
+            var occurrences = new List<Match>();
+            var names = pairs.SelectMany(p => new[] { p.Source, p.Target }).Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (var name in names.OrderByDescending(n => n.Length))
+                foreach (Match match in Regex.Matches(candidate, TextGlossary.Pattern(name),
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
                 {
                     if (used.Skip(match.Index).Take(match.Length).Any(x => x)) continue;
-                    if (missing[pair.Source] <= 0) { invalid = true; break; }
-                    if (!Reserve(match, pair.Target)) return null;
-                    missing[pair.Source]--;
+                    for (var i = match.Index; i < match.Index + match.Length; i++) used[i] = true;
+                    occurrences.Add(match);
                 }
-                if (invalid || missing[pair.Source] != 0)
+            if (occurrences.Count != part.Pairs.Count()) return null;
+            var pending = occurrences.GroupBy(m => m.Value, StringComparer.Ordinal).ToList();
+            while (pending.Count > 0)
+            {
+                var allocated = false;
+                foreach (var group in pending.ToArray())
                 {
-                    // When a target is also a source, only a complete, unambiguous
-                    // assignment of all original occurrences permits correction.
-                    if (!pairs.Any(p => pairs.Any(q => p.Target.Equals(q.Source, StringComparison.OrdinalIgnoreCase))))
-                        return null;
-                    replacements.Clear();
-                    Array.Clear(used, 0, used.Length);
-                    foreach (Match model in Literals.Matches(candidate))
-                        if (IsIdentifier(model.Value) && !pairs.Any(p => p.Source.Equals(model.Value, StringComparison.OrdinalIgnoreCase)))
-                            for (var i = model.Index; i < model.Index + model.Length; i++) used[i] = true;
-                    foreach (var originalPair in pairs.OrderByDescending(p => p.Source.Length))
+                    var pair = pairs.FirstOrDefault(p => p.Source.Equals(group.Key, StringComparison.OrdinalIgnoreCase));
+                    var count = group.Count();
+                    remaining.TryGetValue(group.Key, out var direct);
+                    var canCorrect = pair.Source != null && available[pair.Source] >= count &&
+                        remaining[pair.Target] >= count;
+                    // Defer a spelling that could be either an original or a translation
+                    // until other groups establish which quota it must fill.
+                    if (direct > 0 && canCorrect && pair.Target != group.Key) continue;
+                    var target = group.Key;
+                    if (direct < count)
                     {
-                        var count = originalPair.Count;
-                        foreach (Match match in Regex.Matches(candidate, TextGlossary.Pattern(originalPair.Source),
-                            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
-                            if (Reserve(match, originalPair.Target)) count--;
-                        if (count != 0) return null;
+                        if (direct != 0 || !canCorrect) return null;
+                        target = pair.Target!;
+                        available[pair.Source] -= count;
                     }
-                    break;
+                    remaining[target] -= count;
+                    foreach (var match in group)
+                        replacements.Add((match.Index, match.Length, target));
+                    pending.Remove(group);
+                    allocated = true;
                 }
+                if (allocated) continue;
+                // A complete set of already translated terms (including a cycle)
+                // needs no correction. Otherwise the positions are ambiguous.
+                if (pending.Any(g => !remaining.TryGetValue(g.Key, out var count) || count != g.Count())) return null;
+                foreach (var group in pending)
+                {
+                    remaining[group.Key] = 0;
+                    foreach (var match in group)
+                        replacements.Add((match.Index, match.Length, group.Key));
+                }
+                break;
             }
+            if (remaining.Values.Any(count => count != 0)) return null;
             foreach (var item in replacements.OrderByDescending(r => r.Start))
             {
                 candidate = candidate.Remove(item.Start, item.Length).Insert(item.Start, item.Value);
                 prose = prose.Remove(item.Start, item.Length);
             }
+            // Recheck the final spelling and boundaries, including newly adjacent terms.
+            var verified = new bool[candidate.Length];
+            var models = Literals.Matches(candidate).Cast<Match>().Where(m => IsIdentifier(m.Value)).ToArray();
+            foreach (var model in models)
+                if (!required.ContainsKey(model.Value))
+                    for (var i = model.Index; i < model.Index + model.Length; i++) verified[i] = true;
+            foreach (var target in required.Keys.OrderByDescending(t => t.Length))
+            {
+                var count = 0;
+                foreach (Match match in Regex.Matches(candidate, TextGlossary.Pattern(target)))
+                {
+                    if (verified.Skip(match.Index).Take(match.Length).Any(x => x)) continue;
+                    for (var i = match.Index; i < match.Index + match.Length; i++) verified[i] = true;
+                    count++;
+                }
+                if (count != required[target]) return null;
+            }
+            foreach (var pair in pairs)
+                foreach (Match match in Regex.Matches(candidate, TextGlossary.Pattern(pair.Source),
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                    if (!verified.Skip(match.Index).Take(match.Length).All(x => x))
+                        return null;
             if (part.Terms != null)
                 foreach (var term in part.Terms.OrderByDescending(t => t.Key))
                     source = source.Remove(term.Key, term.Value.Length);
@@ -823,6 +840,9 @@ namespace OfficeTranslate.Core
             string.Equals(NormalizeForComparison(source), NormalizeForComparison(translated), StringComparison.Ordinal);
 
         private static readonly Regex PromptInstructions = new Regex(
+            @"按目标语言自然调整语序|将输入翻译成[^。\r\n]{1,16}(?:。|$)|保留换行和编号、型号|型号、数字、单位、网址和代码|" +
+            @"类标记原样保留一次|不得跨段|逐项翻译表头|分隔符（如 ⟦OT_SEG_01⟧）|须原样保留一次，顺序不变|禁止合并、拆分、补充或提问|" +
+            @"不得原样返回输入或返回空内容|翻译韩语或日语时|英文词与相邻的拉丁字母|英文缩写或数字之间必须保留一个空格|不能直接粘连|" +
             @"你是(?:一名|一个)?专业翻译|自动识别输入的源语言|将输入中的.{0,24}内容翻译成|将输入完整翻译成|" +
             @"只输出(?:完整)?译文|仅(?:输出|返回)(?:完整)?译文|不附带原文或标题|保留换行(?:和编号|、编号)|" +
             @"已经是其他语言的单词|数字、单位、网址和代码保持原样|译文正文必须使用|必须原样、按原顺序|" +
@@ -853,31 +873,46 @@ namespace OfficeTranslate.Core
         {
             var preamble = SourcePreamble.Match(candidate);
             if (preamble.Success && SourcePreamble.IsMatch(source)) return candidate;
-            var label = TranslationLabel.Match(candidate, preamble.Length);
-            if (!label.Success)
-            {
-                if (preamble.Groups["dialogue"].Success) return string.Empty;
-                var originalLabel = TranslationLabel.Match(source);
-                if (originalLabel.Success && originalLabel.Index == source.Length - source.TrimStart().Length)
-                    return source.Substring(0, originalLabel.Index + originalLabel.Length) + candidate;
-                return candidate;
-            }
-            if (!preamble.Success && !string.IsNullOrWhiteSpace(candidate.Substring(0, label.Index)))
-                return candidate;
-
             var original = TranslationLabel.Match(source);
-            var body = candidate.Substring(label.Index + label.Length).TrimEnd();
-            if (!original.Success || original.Index != source.Length - source.TrimStart().Length) return body;
-            var inner = TranslationLabel.Match(body);
-            if (inner.Success && inner.Index == 0) return body;
-            return preamble.Success ? source.Substring(0, original.Index + original.Length) + body : candidate;
+            var keep = original.Success && original.Index == source.Length - source.TrimStart().Length;
+            var start = preamble.Length;
+            if (preamble.Success)
+            {
+                var quoted = source.Trim();
+                if (candidate.IndexOf(quoted, start, StringComparison.Ordinal) == start)
+                    start += quoted.Length;
+            }
+
+            var wrappers = 0;
+            string? innermost = null;
+            while (true)
+            {
+                var label = TranslationLabel.Match(candidate, start);
+                if (!label.Success || !string.IsNullOrWhiteSpace(candidate.Substring(start, label.Index - start))) break;
+                wrappers++;
+                innermost = label.Value;
+                start = label.Index + label.Length;
+            }
+            if (preamble.Groups["dialogue"].Success && innermost == null) return string.Empty;
+            var body = innermost == null ? candidate : candidate.Substring(start).TrimEnd();
+            if (!keep) return body;
+            if (preamble.Success && wrappers == 1) innermost = null;
+            return (innermost ?? source.Substring(0, original.Index + original.Length)) + body;
         }
+
+        private static readonly Regex StatusOnly = new Regex(
+            @"^(?:(?:未翻译|尚未翻译|没有翻译|无法翻译|翻译失败|翻译完成|已翻译|好的|收到|ok|okay|done|yes|nottranslated|untranslated|translationfailed|translated|sorry))+$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         private static TranslationResult? AcceptTranslation(string source, string candidate, TranslationSettings settings,
             string sourceProse, string translatedProse)
         {
             if (ParagraphSeparators.IsMatch(candidate) || (candidate.Contains("⟦OT_SEG_") && !source.Contains("⟦OT_SEG_")))
                 return null;
+            var sourceBody = Regex.Replace(source, @"[\W_]+", "");
+            var outputBody = Regex.Replace(candidate, @"[\W_]+", "");
+            if (sourceBody.Length > 0 && outputBody.StartsWith(sourceBody, StringComparison.OrdinalIgnoreCase) &&
+                StatusOnly.IsMatch(outputBody.Substring(sourceBody.Length))) return null;
             // A short term followed by a gloss can legitimately remain in the source language.
             // Only this format can bypass the unchanged-text and target-script checks.
             var term = source.Trim();
@@ -886,7 +921,7 @@ namespace OfficeTranslate.Core
                 !Regex.IsMatch(term, @"[\r\n。！？!?；;，,]|[.](?:\s|$)") &&
                 term.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length <= 3 &&
                 Regex.IsMatch(output.Substring(term.Length), @"^\s*(?:（[^（）\r\n]+）|\([^()\r\n]+\))$"))
-                return TranslationResult.Translated(source);
+                return TranslationResult.Same(source, cacheable: true);
 
             if (Equivalent(source, candidate)) return null;
             var label = TranslationLabel.Match(source);
@@ -984,8 +1019,15 @@ namespace OfficeTranslate.Core
                 if (originalCount < 10) continue;
                 var remainingCount = SourceLanguageProtector.CountDistinctiveSourceLetters(translated, script);
                 var maximumRemaining = Math.Max(3, (int)Math.Ceiling(originalCount * 0.05));
-                if (remainingCount > maximumRemaining && (script != "英语" ||
-                    !translated.Contains(source.Trim()))) return false;
+                if (remainingCount > maximumRemaining)
+                {
+                    var prefix = source.Trim();
+                    var output = translated.Trim();
+                    if (script != "英语" || !output.StartsWith(prefix, StringComparison.Ordinal) ||
+                        !Regex.IsMatch(output.Substring(prefix.Length), @"^\s*(?:（[^（）]+）|\([^()]+\))$") ||
+                        SourceLanguageProtector.CountDistinctiveSourceLetters(output.Substring(prefix.Length),
+                            settings.TargetLanguage) < requiredTargetLetters) return false;
+                }
             }
             return true;
         }

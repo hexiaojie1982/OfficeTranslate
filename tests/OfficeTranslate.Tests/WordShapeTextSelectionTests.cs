@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -41,6 +42,8 @@ namespace OfficeTranslate.Tests
 
         private sealed class TextRange
         {
+            public OfficeUiDispatcher? Ui;
+            public object? HeaderCell;
             public string Text;
             public int Start;
             public int End;
@@ -59,6 +62,11 @@ namespace OfficeTranslate.Tests
                 int start = 0, end = limit ?? End;
                 return Proxy("Range", call =>
                 {
+                    if (Ui != null)
+                    {
+                        Assert.IsTrue(Ui.IsUiThread);
+                        Assert.AreEqual(ApartmentState.STA, Thread.CurrentThread.GetApartmentState());
+                    }
                     switch (call.MethodName)
                     {
                         case "SetRange":
@@ -97,6 +105,11 @@ namespace OfficeTranslate.Tests
                 Font = font; Paragraph = paragraph;
                 Value = Proxy("Range", call =>
                 {
+                    if (Ui != null)
+                    {
+                        Assert.IsTrue(Ui.IsUiThread);
+                        Assert.AreEqual(ApartmentState.STA, Thread.CurrentThread.GetApartmentState());
+                    }
                     switch (call.MethodName)
                     {
                         case "get_Text": return Text;
@@ -115,6 +128,7 @@ namespace OfficeTranslate.Tests
                         case "set_Font": Font = call.Args[0]; return null;
                         case "get_ParagraphFormat": return Paragraph;
                         case "set_ParagraphFormat": Paragraph = call.Args[0]; return null;
+                        case "get_Cells": return Collection("Cells", HeaderCell!);
                         case "get_Information": return false;
                         case "get_StoryType": return Enum.Parse(OfficeType("WdStoryType"), IsTextFrame ? "wdTextFrameStory" : "wdMainTextStory");
                         case "InStory": return SameStory;
@@ -287,6 +301,115 @@ namespace OfficeTranslate.Tests
             Assert.AreSame(last, range.Applied[0].Font);
             Assert.AreEqual((16, 21), (range.Applied[1].Start, range.Applied[1].End));
             Assert.AreSame(first, range.Applied[1].Font);
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task WordMixedFontsReachWriteTarget(bool shape, bool bilingual)
+        {
+            using (var pump = OfficeUiDispatcherTests.StartPumpingSta())
+            {
+                var ui = pump.Dispatcher;
+                await HostWritebackTests.Exercise(bilingual, async (client, settings, source, first, last, body, write) =>
+                {
+                    var range = new TextRange(source) { Ui = ui };
+                    var red = RunFont(first, 18f, -1, 0, 0, "Arial");
+                    var blue = RunFont(last, 12f, 0, 0, 0, "Calibri");
+                    range.Runs.Add((5, red));
+                    range.Runs.Add((source.Length, blue));
+                    var target = await ui.InvokeAsync(() => Read(CreateService(shape ? new TextRange("") : range,
+                        shape, shape ? new[] { Shape(range) } : null))[0]!);
+                    var content = (FormattedText)target.GetType().GetProperty("Content")!.GetValue(target)!;
+                    var summary = new TranslationTaskSummary(1);
+                    var item = new WordTextTarget(content, result => WriteResult(target, result, bilingual));
+                    await WordTextTranslation.RunAsync(new[] { item }, settings, summary, 0,
+                        (text, token) => client.TranslateDetailedAsync(text, settings, token),
+                        CancellationToken.None, _ => { }, ui, (key, n, total) => key);
+                    var prefix = bilingual && write ? source + "\r" : "";
+                    Assert.AreEqual(prefix + body, range.Text);
+                    Assert.AreEqual(write && !bilingual ? 1 : 0, range.Writes);
+                    Assert.AreEqual(write && bilingual ? 1 : 0, range.Appends);
+                    var spans = new List<(int, int, object)>();
+                    if (write)
+                    {
+                        var offset = prefix.Length;
+                        spans.Add((offset, offset + 3, blue));
+                        spans.Add((offset + 3, offset + 8, red));
+                        if (body.Length > 8) spans.Add((offset + 8, offset + body.Length, blue));
+                    }
+                    Assert.AreEqual(spans.Count, range.Applied.Count);
+                    for (var i = 0; i < spans.Count; i++)
+                    {
+                        Assert.AreEqual((spans[i].Item1, spans[i].Item2), (range.Applied[i].Start, range.Applied[i].End));
+                        Assert.AreSame(spans[i].Item3, range.Applied[i].Font);
+                    }
+                    Assert.AreSame(red, range.Runs[0].Font);
+                    Assert.AreSame(blue, range.Runs[1].Font);
+                    return summary;
+                });
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("adjacent")]
+        [DataRow("gap")]
+        [DataRow("row")]
+        public async Task WordHeadingRowsUsePhysicalTableCoordinates(string scenario)
+        {
+            using (var pump = OfficeUiDispatcherTests.StartPumpingSta())
+            {
+                var ui = pump.Dispatcher;
+                var ranges = new[] { new TextRange("First\r\a"), new TextRange("Last\r\a") };
+                var targets = await ui.InvokeAsync(() =>
+                {
+                    var table = Proxy("Table", c => c.MethodName == "get_Range" ?
+                        Proxy("Range", r => r.MethodName == "get_Start" ? 80 : Unexpected(r)) : Unexpected(c));
+                    var row = Proxy("Row", c => c.MethodName == "get_HeadingFormat" ? -1 : Unexpected(c));
+                    var read = Service.GetMethod("ToTarget", BindingFlags.Static | BindingFlags.NonPublic)!;
+                    return ranges.Select((range, i) =>
+                    {
+                        range.Ui = ui;
+                        var full = Proxy("Range", c => c.MethodName switch
+                        {
+                            "get_Start" => range.Start,
+                            "get_End" => range.End,
+                            "get_Rows" => Collection("Rows", row),
+                            "get_Tables" => Collection("Tables", table),
+                            _ => Unexpected(c)
+                        });
+                        range.HeaderCell = Proxy("Cell", c => c.MethodName switch
+                        {
+                            "get_Range" => full,
+                            "get_RowIndex" => scenario == "row" ? i + 1 : 1,
+                            "get_ColumnIndex" => scenario == "row" ? 1 : i == 0 ? 1 : scenario == "gap" ? 3 : 2,
+                            _ => Unexpected(c)
+                        });
+                        var target = read.Invoke(null, new[] { range.Value })!;
+                        var content = (FormattedText)target.GetType().GetProperty("Content")!.GetValue(target)!;
+                        var header = (HeaderPosition)target.GetType().GetProperty("Header")!.GetValue(target)!;
+                        return new WordTextTarget(content, result => WriteResult(target, result), header);
+                    }).ToArray();
+                });
+                var handler = new PromptEchoTests.Handler();
+                handler.Reply = _ => handler.Inputs.Last().Contains("OT_SEG") ? "首项⟦OT_SEG_01⟧末项" :
+                    handler.Inputs.Last() == "First" ? "首项" : "末项";
+                var settings = PromptEchoTests.Settings();
+                settings.MaxParallelTextBlocks = 1;
+                using (var client = new TranslationClient(handler))
+                {
+                    var context = new TranslationClient.ContextTranslator(client, settings);
+                    await WordTextTranslation.RunAsync(targets, settings, new TranslationTaskSummary(2), 0,
+                        (text, token) => client.TranslateDetailedAsync(text, settings, token),
+                        CancellationToken.None, _ => { }, ui, (key, n, total) => key, context);
+                }
+                CollectionAssert.AreEqual(scenario == "adjacent" ? new[] { "First\n⟦OT_SEG_01⟧\nLast" } :
+                    new[] { "First", "Last" }, handler.Inputs);
+                CollectionAssert.AreEqual(new[] { "首项", "末项" }, ranges.Select(r => r.Text).ToArray());
+                Assert.IsTrue(ranges.All(r => r.Writes == 1));
+            }
         }
 
         [TestMethod]

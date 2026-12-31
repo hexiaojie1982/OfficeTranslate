@@ -122,6 +122,46 @@ namespace OfficeTranslate.Tests
             }
         }
 
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task FailedWholeBlockBeforeLocalTermProjectsOnlyTranslatedParagraph(bool bilingual)
+        {
+            const string source = "First line\rSecond line\rTEST";
+            const string replaced = "First line\rSecond line\r新名";
+            var settings = Settings(source: "自动检测");
+            settings.Glossary = "TEST=新名";
+            var handler = new Handler(settings.Provider, (_, call) => "按目标语言自然调整语序");
+            using (var client = new TranslationClient(handler))
+            {
+                for (var pass = 1; pass <= 2; pass++)
+                {
+                    var spans = new List<(int, int, int)>();
+                    var content = new FormattedText(source);
+                    content.AddRun(11, (start, length) => spans.Add((start, length, 1)));
+                    content.AddRun(23, (start, length) => spans.Add((start, length, 2)));
+                    content.AddRun(source.Length, (start, length) => spans.Add((start, length, 3)));
+                    var result = await content.TranslateAsync((text, token) =>
+                        client.TranslateDetailedAsync(text, settings, token), CancellationToken.None);
+                    Assert.AreEqual(replaced, result.Text);
+                    Assert.AreEqual("新名", result.BilingualText);
+                    CollectionAssert.AreEqual(new[] { false, false, true }, result.ChangedParagraphs);
+                    Assert.IsTrue(result.Partial && result.Changed && result.NeedsReview);
+                    Assert.IsFalse(result.FromCache);
+                    Assert.AreEqual(1, result.PromptEchoReviews);
+                    Assert.AreEqual(pass * 2, handler.Inputs.Count);
+                    Assert.AreEqual("First line\rSecond line", handler.Inputs[2 * pass - 2]);
+                    Assert.AreEqual("First line⟦OT_KEEP_0001⟧Second line", handler.Inputs[2 * pass - 1]);
+                    var prefix = bilingual ? source + "\r" : "";
+                    var body = bilingual ? result.BilingualText : result.Text;
+                    Assert.AreEqual(bilingual ? source + "\r新名" : replaced, prefix + body);
+                    content.Apply(result, body.Length, prefix.Length, restoreSource: false);
+                    CollectionAssert.AreEqual(bilingual ? new[] { (28, 2, 3) } :
+                        new[] { (0, 11, 1), (11, 12, 2), (23, 2, 3) }, spans);
+                }
+            }
+        }
+
         [TestMethod]
         public async Task AlignedBlockRetriesOnlyFailedMiddleAndOmitsItFromBilingualText()
         {

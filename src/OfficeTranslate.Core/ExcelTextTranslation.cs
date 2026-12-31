@@ -74,7 +74,7 @@ namespace OfficeTranslate.Core
                                 var result = results[i];
                                 if (result.Changed)
                                 {
-                                    var translated = (settings.BilingualMode ? result.BilingualText : result.Text).TrimEnd('\r', '\n');
+                                    var translated = settings.BilingualMode ? result.BilingualText : result.Text;
                                     var prefix = settings.BilingualMode ? target.Text + Environment.NewLine : "";
                                     target.Write(prefix + translated, settings.BilingualMode);
                                     content.Apply(result, translated.Length, prefix.Length);

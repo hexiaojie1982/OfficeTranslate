@@ -57,14 +57,13 @@ namespace OfficeTranslate.Core
                 source = new[] { Text };
                 target = new[] { result.Text };
             }
+            var projection = bilingual ? new HashSet<int>(result.BilingualParts()) : null;
             var ranges = new List<(int Start, int Length, int Run)>();
             var sourceStart = 0;
             var targetStart = 0;
             for (var i = 0; i < source.Length; i++)
             {
-                var include = !bilingual || (i % 2 == 0 ? result.ChangedParagraphs![i / 2] :
-                    targetStart > 0 && result.ChangedParagraphs![(i + 1) / 2]);
-                if (include)
+                if (projection == null || projection.Contains(i))
                 {
                     var terms = context == null ? result.Glossary?.MatchTerms(source[i]) : context.MatchTerms(source[i]);
                     MapParagraph(source[i], target[i], sourceStart, targetStart, terms, ranges);

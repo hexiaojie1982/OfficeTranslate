@@ -138,7 +138,7 @@ namespace OfficeTranslate.Tests
                 {
                     Assert.IsTrue(pump.Dispatcher.IsUiThread);
                     Assert.AreEqual(bilingual, mode);
-                    Assert.AreEqual((bilingual ? i + Environment.NewLine : "") + "译文" + i, text);
+                    Assert.AreEqual((bilingual ? i + Environment.NewLine : "") + "译文" + i + (i < limit ? "\r\n" : ""), text);
                     writes.Add(i);
                     written.Release();
                 })).ToArray();

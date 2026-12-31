@@ -25,7 +25,31 @@ namespace OfficeTranslate.Core
 
         internal bool Partial { get; }
         internal TextGlossary? Glossary { get; set; }
-        internal bool[]? ChangedParagraphs { get; set; }
+        internal bool[]? ChangedParagraphs { get; private set; }
+        internal bool CacheableSame { get; private set; }
+
+        internal void AlignParagraphs(string source)
+        {
+            var original = TranslationClient.ParagraphSeparators.Split(source);
+            var translated = TranslationClient.ParagraphSeparators.Split(Text);
+            if (original.Length != translated.Length)
+                throw new InvalidOperationException("Inconsistent translation paragraph boundaries.");
+            ChangedParagraphs = original.Where((_, i) => i % 2 == 0)
+                .Select((value, i) => value != translated[2 * i]).ToArray();
+        }
+
+        // Both the text and the formatting use these indices into the split text.
+        internal IEnumerable<int> BilingualParts()
+        {
+            var previous = false;
+            for (var i = 0; i < ChangedParagraphs!.Length; i++)
+            {
+                if (!ChangedParagraphs[i]) continue;
+                if (previous) yield return 2 * i - 1;
+                yield return 2 * i;
+                previous = true;
+            }
+        }
         internal (int Start, int Length, int Run)[]? Ranges { get; set; }
         internal (int Start, int Length, int Run)[]? BilingualRanges { get; set; }
 
@@ -33,21 +57,15 @@ namespace OfficeTranslate.Core
         {
             get
             {
+                if (!Changed) return string.Empty;
                 if (ChangedParagraphs == null) return Text;
                 var parts = TranslationClient.ParagraphSeparators.Split(Text);
-                var output = new StringBuilder();
-                for (var i = 0; i < ChangedParagraphs.Length; i++)
-                {
-                    if (!ChangedParagraphs[i]) continue;
-                    if (output.Length > 0) output.Append(parts[2 * i - 1]);
-                    output.Append(parts[2 * i]);
-                }
-                return output.ToString();
+                return string.Concat(BilingualParts().Select(index => parts[index]));
             }
         }
 
-        internal static TranslationResult Same(string text) =>
-            new TranslationResult(text, false, false, false, false);
+        internal static TranslationResult Same(string text, bool cacheable = false) =>
+            new TranslationResult(text, false, false, false, false) { CacheableSame = cacheable };
         public string Text { get; }
         public bool Changed { get; }
         public bool FromCache { get; }
@@ -61,8 +79,8 @@ namespace OfficeTranslate.Core
             int fallbackTranslatedParagraphs = 0, int fallbackReviewParagraphs = 0, int promptEchoReviews = 0) =>
             new TranslationResult(text, true, false, false, needsReview, fallbackTranslatedParagraphs, fallbackReviewParagraphs, promptEchoReviews, fallbackReviewParagraphs > 0);
 
-        internal static TranslationResult Cached(string text) =>
-            new TranslationResult(text, true, true, false, false);
+        internal static TranslationResult Cached(string text, bool changed = true) =>
+            new TranslationResult(text, changed, true, false, false);
 
         internal static TranslationResult Skipped(string text) =>
             new TranslationResult(text, false, false, true, false);
