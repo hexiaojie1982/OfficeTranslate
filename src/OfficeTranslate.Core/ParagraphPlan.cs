@@ -6,7 +6,7 @@ using static OfficeTranslate.Core.SourceLanguageProtector;
 
 namespace OfficeTranslate.Core
 {
-    internal enum SpanKind { Body, Label, Term, Model, Technical, Quantity, Marker, Foreign }
+    internal enum SpanKind { Body, Label, Term, Model, Technical, Quantity, Marker, Foreign, Symbol }
 
     internal sealed class TextSpan
     {
@@ -34,8 +34,6 @@ namespace OfficeTranslate.Core
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex BodyLabel = new Regex(LabelPattern,
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        private static readonly Regex Quantity = new Regex(
-            @"\G(?:[+\-−±＋－﹢﹣][\t\p{Zs}]*)*(?:\d+|[.,．，]\d+)(?:[.,．，/／]\d+)*");
         private static readonly Regex Unit = new Regex(
             @"\G[\t\p{Zs}]*(?:mA|mV|kV|ms|kHz|MHz|GHz|kg|mm|cm|km|kW|GB|MB|°C|Hz|A|V|s|g|m|W|%)");
         private static readonly Regex Marker = new Regex(@"\G⟦OT_KEEP_\d+⟧");
@@ -55,18 +53,55 @@ namespace OfficeTranslate.Core
         }
 
         private static bool IsSign(char ch) => "+-−±＋－﹢﹣".IndexOf(ch) >= 0;
+        private static bool Digit(string text, int index) => UnicodeProperties.Decimal(Scalar(text, index));
+        private static bool ContainsDigit(string text, int start, int end)
+        {
+            for (var i = start; i < end; i += ScalarLength(text, i))
+                if (Digit(text, i)) return true;
+            return false;
+        }
+
+        private static bool Join(char value) => value == '\u200C' || value == '\u200D';
+
+        private static int NumberEnd(string text, int start)
+        {
+            var pos = start;
+            while (pos < text.Length && IsSign(text[pos])) pos = SkipUnitSpace(text, pos + 1);
+            if (pos < text.Length && ".,．，".IndexOf(text[pos]) >= 0) pos++;
+            if (pos == text.Length || !Digit(text, pos)) return start;
+            do
+            {
+                while (pos < text.Length && Digit(text, pos)) pos += ScalarLength(text, pos);
+                if (pos + 1 >= text.Length || ".,．，/／".IndexOf(text[pos]) < 0 || !Digit(text, pos + 1))
+                    return pos;
+                pos++;
+            } while (true);
+        }
+
+        private static int AfterJoin(string text, int start)
+        {
+            var i = start;
+            while (i < text.Length && (Join(text[i]) || IsMark(text, i))) i += ScalarLength(text, i);
+            return i;
+        }
+
         private static bool WordAt(string text, int index) =>
-            Latin(text, index) || char.IsDigit(text, index) || text[index] == '_' || IsMark(text, index);
-        private static bool Connected(string text, int index) =>
-            index > 0 && index + 1 < text.Length && IsWordConnector(text[index]) &&
-            WordAt(text, Previous(text, index)) && WordAt(text, index + 1);
+            Latin(text, index) || Digit(text, index) || text[index] == '_' || IsMark(text, index);
+        private static bool Connected(string text, int index)
+        {
+            if (index == 0 || index + 1 >= text.Length || !WordAt(text, Previous(text, index))) return false;
+            if (IsWordConnector(text[index])) return WordAt(text, index + 1);
+            if (!Join(text[index])) return false;
+            var next = AfterJoin(text, index);
+            return next < text.Length && WordAt(text, next);
+        }
 
         private static int Previous(string text, int index) =>
             index >= 2 && char.IsSurrogatePair(text, index - 2) ? index - 2 : index - 1;
 
         private static int BaseIndex(string text, int index)
         {
-            while (index > 0 && IsMark(text, index)) index = Previous(text, index);
+            while (index > 0 && (IsMark(text, index) || Join(text[index]))) index = Previous(text, index);
             return index;
         }
 
@@ -80,7 +115,7 @@ namespace OfficeTranslate.Core
         private static bool Latin(string text, int index) => ScriptAt(text, index) == Script.Latin;
 
         private static bool UnitPart(string text, int index) =>
-            index < text.Length && (IsMark(text, index) || char.IsDigit(text, index) ||
+            index < text.Length && (IsMark(text, index) || Digit(text, index) ||
                 text[index] == '_' || IsLetter(text, index) && !Cjk(text, index));
 
         private static int SkipUnitSpace(string text, int index)
@@ -92,7 +127,12 @@ namespace OfficeTranslate.Core
 
         private static int UnitEnd(string text, int numberEnd)
         {
-            var unit = Unit.Match(text, numberEnd);
+            // Fold width only in the recognition view. Its UTF-16 offsets
+            // still address the exact, case-sensitive spelling in the input.
+            var limit = SkipUnitSpace(text, numberEnd);
+            var view = text.Substring(numberEnd, Math.Min(text.Length, limit + 4) - numberEnd)
+                .Select(c => c >= '！' && c <= '～' ? (char)(c - 0xFEE0) : c).ToArray();
+            var unit = Unit.Match(new string(view));
             if (!unit.Success) return numberEnd;
             var end = numberEnd + unit.Length;
             // A spaced ordinary word such as "3 motors" is prose.
@@ -100,7 +140,7 @@ namespace OfficeTranslate.Core
                 !unit.Value.EndsWith("%", StringComparison.Ordinal)) return numberEnd;
             while (end < text.Length)
             {
-                if (UnitPart(text, end))
+                if (UnitPart(text, end) || "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻".IndexOf(text[end]) >= 0)
                 {
                     end += ScalarLength(text, end);
                     continue;
@@ -108,7 +148,7 @@ namespace OfficeTranslate.Core
                 var connector = SkipUnitSpace(text, end);
                 if (connector == text.Length) break;
                 var ch = text[connector];
-                var compound = "/／·⋅∙・×*＊".IndexOf(ch) >= 0;
+                var compound = "/／∕⁄÷·⋅∙・×*＊".IndexOf(ch) >= 0;
                 if (!compound && (connector != end || !IsWordConnector(ch) && !IsSign(ch))) break;
                 var next = compound ? SkipUnitSpace(text, connector + 1) : connector + 1;
                 if (!UnitPart(text, next)) break;
@@ -136,6 +176,7 @@ namespace OfficeTranslate.Core
                 if (index < 0 || index >= text.Length) return false;
                 if (step > 0 && IsMark(text, index)) return true;
                 if (IsWordConnector(text[index])) index = step > 0 ? index + 1 : Previous(text, index);
+                if (step > 0) index = AfterJoin(text, index);
                 return index >= 0 && index < text.Length &&
                     SameScript(text, BaseIndex(text, edge), BaseIndex(text, index));
             }
@@ -144,8 +185,10 @@ namespace OfficeTranslate.Core
 
         private static bool Edge(string text, int start, int end)
         {
-            if (start > 0 && char.IsDigit(text[start]) && IsSign(text[start - 1])) return false;
+            if (start > 0 && Digit(text, start) && IsSign(text[start - 1])) return false;
             if (end < text.Length && IsMark(text, end)) return false;
+            if (start > 0 && WordAt(text, start) && Join(text[Previous(text, start)]) &&
+                WordAt(text, BaseIndex(text, Previous(text, start)))) return false;
             if (WordAt(text, start) && start > 0 && (WordAt(text, Previous(text, start)) || Connected(text, start - 1))) return false;
             return !WordAt(text, Previous(text, end)) || end == text.Length || !WordAt(text, end) && !Connected(text, end);
         }
@@ -153,11 +196,24 @@ namespace OfficeTranslate.Core
         internal static IEnumerable<TextSpan> Tokens(string text, int offset, string language)
         {
             var automatic = IsAutomatic(language);
+            var elements = UnicodeProperties.TextElements(text);
+            var elementIndex = 0;
             for (var i = offset; i < text.Length;)
             {
                 var start = i;
                 var ch = text[i];
                 i += ScalarLength(text, start);
+                if (UnicodeProperties.CompoundSymbol(text, start))
+                {
+                    while (elementIndex < elements.Length && elements[elementIndex] <= start) elementIndex++;
+                    var end = elementIndex < elements.Length ? elements[elementIndex] : text.Length;
+                    if (end > i)
+                    {
+                        yield return new TextSpan(start, text.Substring(start, end - start), SpanKind.Symbol);
+                        i = end;
+                        continue;
+                    }
+                }
                 if (ch == '⟦')
                 {
                     var marker = Marker.Match(text, start);
@@ -171,13 +227,13 @@ namespace OfficeTranslate.Core
                 var boundary = start == offset || !WordAt(text, Previous(text, start));
                 var decimalPoint = ".,．".IndexOf(ch) >= 0 ||
                     ch == '，' && (start == offset || char.IsWhiteSpace(text[start - 1]));
-                if (char.IsDigit(ch) || boundary && (IsSign(ch) || decimalPoint))
+                if (Digit(text, start) || boundary && (IsSign(ch) || decimalPoint))
                 {
-                    var number = Quantity.Match(text, start);
-                    if (number.Success)
+                    var numberEnd = NumberEnd(text, start);
+                    if (numberEnd > start)
                     {
-                        var end = UnitEnd(text, start + number.Length);
-                        if (Edge(text, start, end) || !char.IsDigit(ch))
+                        var end = UnitEnd(text, numberEnd);
+                        if (Edge(text, start, end) || !Digit(text, start))
                         {
                             yield return new TextSpan(start, text.Substring(start, end - start), SpanKind.Quantity);
                             i = end;
@@ -194,16 +250,25 @@ namespace OfficeTranslate.Core
                     var latin = ContainsSourceLetter(word, "英语");
                     var foreign = !automatic && latin && !ContainsSourceLetter(word, language);
                     var kind = SpanKind.Body;
-                    if (word.Any(char.IsDigit)) kind = latin ? SpanKind.Model : SpanKind.Quantity;
+                    if (ContainsDigit(text, start, i)) kind = latin ? SpanKind.Model : SpanKind.Quantity;
                     else if (Technical.IsMatch(word)) kind = SpanKind.Technical;
                     else if (foreign) kind = SpanKind.Foreign;
                     yield return new TextSpan(start, word, kind);
                 }
                 else if (IsLetter(text, start))
                 {
-                    while (i < text.Length && (SameScript(text, start, i) || IsMark(text, i) ||
-                        IsWordConnector(text[i]) && i + 1 < text.Length && SameScript(text, start, i + 1)))
-                        i += ScalarLength(text, i);
+                    while (i < text.Length)
+                    {
+                        if (IsMark(text, i) || SameScript(text, start, i))
+                        {
+                            i += ScalarLength(text, i);
+                            continue;
+                        }
+                        if (!IsWordConnector(text[i]) && !Join(text[i])) break;
+                        var next = AfterJoin(text, i + 1);
+                        if (next == text.Length || !SameScript(text, start, next)) break;
+                        i = next + ScalarLength(text, next);
+                    }
                     var foreign = !automatic && !IsSourceLetter(text, start, language);
                     // Spaced scripts have natural words even when no protection is required.
                     if (foreign || !Cjk(text, start) || ScriptAt(text, start) == Script.Hangul)
@@ -292,8 +357,11 @@ namespace OfficeTranslate.Core
                     if (!termEdges.Contains(i)) Boundaries.Remove(i);
             foreach (var span in Spans.Where(s => s.Kind != SpanKind.Body))
                 for (var i = span.Start + 1; i < span.End; i++) Boundaries.Remove(i);
+            // Keep each native body label chain with the first following body element.
+            // This prevents a fragment ending in a label from losing its owner.
             foreach (var label in BodyLabels)
-                for (var i = label.Start + 1; i < label.End; i++) Boundaries.Remove(i);
+                for (var i = label.Start + 1; i <= label.End; i++) Boundaries.Remove(i);
+            Boundaries.Add(text.Length);
             // A source literal pair belongs to a single request. A canonical
             // marker is already an indivisible token in the same plan.
             var open = new Stack<int>();

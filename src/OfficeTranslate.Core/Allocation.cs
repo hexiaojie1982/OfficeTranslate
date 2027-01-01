@@ -196,6 +196,9 @@ namespace OfficeTranslate.Core
                 if (original.Contains("/") && !original.Any(char.IsLetterOrDigit) &&
                     body.Count(ch => ch == '/') > original.Count(ch => ch == '/')) return null;
             }
+            // The complete allocation, including fixed positions, must
+            // conserve the multiset for each literal pair and its parent.
+            var originalSpans = source;
             var anchors = new List<Anchor>();
             if (fixedSpans != null)
             {
@@ -217,6 +220,18 @@ namespace OfficeTranslate.Core
             var groups = output.GroupBy(s => s.Value).ToDictionary(g => g.Key, g => g.ToArray());
             if (required.All(g => groups.TryGetValue(g.Key, out var values) && values.Length == g.Value.Length))
             {
+                if (plan.Text.Contains("⟦") || text.Contains("⟦"))
+                {
+                    var from = ProtectedTranslationText.Owners(plan.Text, originalSpans);
+                    var to = ProtectedTranslationText.Owners(text, all);
+                    var counts = originalSpans.Select((s, i) => (Owner: from[i], Value: s.Target))
+                        .GroupBy(k => k).ToDictionary(g => g.Key, g => g.Count());
+                    foreach (var key in all.Select((s, i) => (Owner: to[i], s.Value)))
+                    {
+                        if (!counts.TryGetValue(key, out var count) || count == 0) return null;
+                        counts[key]--;
+                    }
+                }
                 anchors.AddRange(required.Where(g => g.Value.Length == 1).Select(g =>
                 {
                     var input = g.Value[0];

@@ -68,11 +68,151 @@ namespace OfficeTranslate.Core
             return Script.None;
         }
 
+        private static bool Contains((int First, int Last)[] ranges, int value)
+        {
+            int low = 0, high = ranges.Length - 1;
+            while (low <= high)
+            {
+                int middle = low + (high - low) / 2;
+                var range = ranges[middle];
+                if (value < range.First) high = middle - 1;
+                else if (value > range.Last) low = middle + 1;
+                else return true;
+            }
+            return false;
+        }
+
+        internal static bool Decimal(int scalar) => Contains(Decimals, scalar);
+        internal static bool Format(int scalar) => Contains(Formats, scalar);
+        private static readonly (int First, int Last)[] Decimals =
+        {
+            (0x30, 0x39),
+            (0x660, 0x669),
+            (0x6F0, 0x6F9),
+            (0x7C0, 0x7C9),
+            (0x966, 0x96F),
+            (0x9E6, 0x9EF),
+            (0xA66, 0xA6F),
+            (0xAE6, 0xAEF),
+            (0xB66, 0xB6F),
+            (0xBE6, 0xBEF),
+            (0xC66, 0xC6F),
+            (0xCE6, 0xCEF),
+            (0xD66, 0xD6F),
+            (0xDE6, 0xDEF),
+            (0xE50, 0xE59),
+            (0xED0, 0xED9),
+            (0xF20, 0xF29),
+            (0x1040, 0x1049),
+            (0x1090, 0x1099),
+            (0x17E0, 0x17E9),
+            (0x1810, 0x1819),
+            (0x1946, 0x194F),
+            (0x19D0, 0x19D9),
+            (0x1A80, 0x1A89),
+            (0x1A90, 0x1A99),
+            (0x1B50, 0x1B59),
+            (0x1BB0, 0x1BB9),
+            (0x1C40, 0x1C49),
+            (0x1C50, 0x1C59),
+            (0xA620, 0xA629),
+            (0xA8D0, 0xA8D9),
+            (0xA900, 0xA909),
+            (0xA9D0, 0xA9D9),
+            (0xA9F0, 0xA9F9),
+            (0xAA50, 0xAA59),
+            (0xABF0, 0xABF9),
+            (0xFF10, 0xFF19),
+            (0x104A0, 0x104A9),
+            (0x10D30, 0x10D39),
+            (0x10D40, 0x10D49),
+            (0x11066, 0x1106F),
+            (0x110F0, 0x110F9),
+            (0x11136, 0x1113F),
+            (0x111D0, 0x111D9),
+            (0x112F0, 0x112F9),
+            (0x11450, 0x11459),
+            (0x114D0, 0x114D9),
+            (0x11650, 0x11659),
+            (0x116C0, 0x116C9),
+            (0x116D0, 0x116E3),
+            (0x11730, 0x11739),
+            (0x118E0, 0x118E9),
+            (0x11950, 0x11959),
+            (0x11BF0, 0x11BF9),
+            (0x11C50, 0x11C59),
+            (0x11D50, 0x11D59),
+            (0x11DA0, 0x11DA9),
+            (0x11F50, 0x11F59),
+            (0x16130, 0x16139),
+            (0x16A60, 0x16A69),
+            (0x16AC0, 0x16AC9),
+            (0x16B50, 0x16B59),
+            (0x16D70, 0x16D79),
+            (0x1CCF0, 0x1CCF9),
+            (0x1D7CE, 0x1D7FF),
+            (0x1E140, 0x1E149),
+            (0x1E2F0, 0x1E2F9),
+            (0x1E4F0, 0x1E4F9),
+            (0x1E5F1, 0x1E5FA),
+            (0x1E950, 0x1E959),
+            (0x1FBF0, 0x1FBF9),
+        };
+        private static readonly (int First, int Last)[] Formats =
+        {
+            (0xAD, 0xAD),
+            (0x600, 0x605),
+            (0x61C, 0x61C),
+            (0x6DD, 0x6DD),
+            (0x70F, 0x70F),
+            (0x890, 0x891),
+            (0x8E2, 0x8E2),
+            (0x180E, 0x180E),
+            (0x200B, 0x200F),
+            (0x202A, 0x202E),
+            (0x2060, 0x2064),
+            (0x2066, 0x206F),
+            (0xFEFF, 0xFEFF),
+            (0xFFF9, 0xFFFB),
+            (0x110BD, 0x110BD),
+            (0x110CD, 0x110CD),
+            (0x13430, 0x1343F),
+            (0x1BCA0, 0x1BCA3),
+            (0x1D173, 0x1D17A),
+            (0xE0001, 0xE0001),
+            (0xE0020, 0xE007F),
+        };
+
+        private static bool Regional(int scalar) => scalar >= 0x1F1E6 && scalar <= 0x1F1FF;
+
+        private static bool Pictograph(int scalar) =>
+            scalar >= 0x1F000 && scalar <= 0x1FAFF && !Regional(scalar) ||
+            scalar >= 0x2300 && scalar <= 0x27FF || scalar == 0xA9 || scalar == 0xAE;
+
+        internal static bool CompoundSymbol(string text, int index)
+        {
+            var value = SourceLanguageProtector.Scalar(text, index);
+            return Pictograph(value) || Regional(value);
+        }
+
         internal static int[] TextElements(string text)
         {
             var starts = new List<int>();
+            int previous = -1, regionalCount = 0;
+            bool pictograph = false, joined = false;
             for (var i = 0; i < text.Length; i += SourceLanguageProtector.ScalarLength(text, i))
-                if (i == 0 || !SourceLanguageProtector.IsMark(text, i)) starts.Add(i);
+            {
+                var value = SourceLanguageProtector.Scalar(text, i);
+                bool extend = Of(value) == Script.Mark || value == 0x200C ||
+                    value >= 0x1F3FB && value <= 0x1F3FF || value >= 0xE0020 && value <= 0xE007F;
+                if (i == 0 || !(extend || value == 0x200D || joined && Pictograph(value) ||
+                    Regional(value) && regionalCount % 2 == 1 || previous == '\r' && value == '\n'))
+                    starts.Add(i);
+                joined = value == 0x200D && pictograph;
+                if (!extend) pictograph = Pictograph(value);
+                regionalCount = Regional(value) ? regionalCount + 1 : 0;
+                previous = value;
+            }
             return starts.ToArray();
         }
 

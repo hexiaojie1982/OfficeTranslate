@@ -197,36 +197,101 @@ namespace OfficeTranslate.Core
         }
 
         private const string MarkerSeparator = @"[\s_\-:：.．＿－\u200B-\u200D\uFEFF]*";
-        // Recognize a protocol stem at a word boundary. A bare stem must
-        // end there too: the "ot seg" inside "hot segment" is ordinary text.
+        // Ordinary words separated by spaces need a serial number or
+        // a protocol delimiter. Enclosures also identify unfinished stems.
         private const string WordEdge = @"[A-Za-zＡ-Ｚａ-ｚ0-9０-９]";
+        private const string Strong = @"[_＿:：.\-－\u200B-\u200D\uFEFF]";
+        private const string Stem = @"(?:[KＫ](?:" + MarkerSeparator + @"[EＥ](?:" + MarkerSeparator +
+            @"[EＥ](?:" + MarkerSeparator + @"[PＰ])?)?)?|[SＳ](?:" + MarkerSeparator +
+            @"[EＥ](?:" + MarkerSeparator + @"[GＧ])?)?)";
         private static readonly Regex Protocol = new Regex(
-            @"⟦OT_KEEP_\d+⟧|[⟦⟧]|(?<!" + WordEdge + @")[OＯ]" + MarkerSeparator + @"[TＴ]" + MarkerSeparator +
-            @"(?:[KＫ]" + MarkerSeparator + @"[EＥ]" + MarkerSeparator + @"[EＥ]" + MarkerSeparator +
-            @"[PＰ]|[SＳ]" + MarkerSeparator + @"[EＥ]" + MarkerSeparator + @"[GＧ])" +
-            @"(?:[_＿:：.\-－]\s*[A-Za-zＡ-Ｚａ-ｚ\d]*|\s*\d+|(?!" + WordEdge + @"))",
+            @"⟦OT_KEEP_\d+⟧|[⟦⟧]|(?<!" + WordEdge + @")[OＯ]" + MarkerSeparator +
+            @"[TＴ]" + MarkerSeparator + Stem + @"(?!" + WordEdge + @")" +
+            @"(?:\s*" + Strong + @"\s*" + WordEdge + @"*|\s*\d+)?",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex Signal = new Regex(Strong + @"|\d");
+        private static IEnumerable<Match> ProtocolTokens(string text)
+        {
+            const string opening = "[［(（【<＜{｛";
+            const string closing = "]］)）】>＞}｝";
+            foreach (Match match in Protocol.Matches(text))
+            {
+                if (match.Value[0] == '⟦' || match.Value[0] == '⟧' || Signal.IsMatch(match.Value))
+                {
+                    yield return match;
+                    continue;
+                }
+                var left = match.Index - 1;
+                var right = match.Index + match.Length;
+                while (left >= 0 && char.IsWhiteSpace(text[left])) left--;
+                while (right < text.Length && char.IsWhiteSpace(text[right])) right++;
+                if (left >= 0 && right < text.Length && opening.IndexOf(text[left]) >= 0 &&
+                    opening.IndexOf(text[left]) == closing.IndexOf(text[right])) yield return match;
+            }
+        }
 
-        // Compare the ordered literal stream after removing only issued
-        // tokens. An anchor inside a pair must stay inside that same pair.
+        private static bool Visible(string text, int first, int end)
+        {
+            for (var i = first; i < end; i += SourceLanguageProtector.ScalarLength(text, i))
+                if (!char.IsWhiteSpace(text, i) && !SourceLanguageProtector.IsMark(text, i) &&
+                    !UnicodeProperties.Format(SourceLanguageProtector.Scalar(text, i)))
+                    return true;
+            return false;
+        }
+
+        // Track only direct content. A nested pair cannot supply the
+        // missing text of its parent, and issued tokens count as content.
         private static List<Match>? LiteralStructure(string text, HashSet<string> issued, out List<bool> emptyPairs)
         {
             var literals = new List<Match>();
             emptyPairs = new List<bool>();
-            var open = new Stack<int>();
-            foreach (Match token in Protocol.Matches(text))
+            var open = new Stack<bool>();
+            int start = 0;
+            bool visible = false;
+            foreach (var token in ProtocolTokens(text))
             {
-                if (issued.Remove(token.Value)) continue;
-                if (token.Value == "⟦") open.Push(token.Index);
-                if (token.Value == "⟧")
+                visible |= Visible(text, start, token.Index);
+                start = token.Index + token.Length;
+                if (issued.Remove(token.Value))
+                {
+                    visible = true;
+                    continue;
+                }
+                if (token.Value == "⟦")
+                {
+                    open.Push(visible);
+                    visible = false;
+                }
+                else if (token.Value == "⟧")
                 {
                     if (open.Count == 0) return null;
-                    var start = open.Pop() + 1;
-                    emptyPairs.Add(string.IsNullOrWhiteSpace(text.Substring(start, token.Index - start)));
+                    emptyPairs.Add(!visible);
+                    visible = open.Pop();
                 }
+                else visible = true;
                 literals.Add(token);
             }
             return open.Count == 0 && issued.Count == 0 ? literals : null;
+        }
+
+        // Each opening has a stable ordinal in the validated literal stream.
+        // An interval belongs to its innermost opening, or to the root.
+        internal static int[] Owners(string text, TextSpan[] spans)
+        {
+            var owners = new int[spans.Length];
+            var path = new Stack<int>();
+            path.Push(0);
+            int index = 0, ordinal = 0;
+            foreach (var token in ProtocolTokens(text))
+            {
+                if (token.Value != "⟦" && token.Value != "⟧") continue;
+                while (index < spans.Length && spans[index].Start < token.Index)
+                    owners[index++] = path.Peek();
+                if (token.Value == "⟦") path.Push(++ordinal);
+                else if (path.Count > 1) path.Pop();
+            }
+            while (index < spans.Length) owners[index++] = path.Peek();
+            return owners;
         }
 
         internal static bool ValidProtocol(string source, string candidate, IEnumerable<string>? issued = null,
