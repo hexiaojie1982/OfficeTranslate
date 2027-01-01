@@ -48,6 +48,52 @@ namespace OfficeTranslate.Tests
         };
 
         [DataTestMethod]
+        [DataRow("韩语", "문을 열지 마세요.", "简体中文", "打开门。", false)]
+        [DataRow("日语", "扉を開けないでください。", "简体中文", "请打开门。", false)]
+        [DataRow("英语", "Open the gate.", "韩语", "문을 열지 마세요.", false)]
+        [DataRow("英语", "Open the gate.", "日语", "門を開けないでください。", false)]
+        [DataRow("英语", "Open the gate.", "繁體中文", "請勿開門。", false)]
+        [DataRow("英语", "Open the gate.", "德语", "Öffnen Sie das Tor nicht.", false)]
+        [DataRow("英语", "Open the gate.", "法语", "Ne pas ouvrir la porte.", false)]
+        [DataRow("英语", "Open the gate.", "西班牙语", "No abra la puerta.", false)]
+        [DataRow("英语", "Open the gate.", "意大利语", "Non aprire il cancello.", false)]
+        [DataRow("英语", "Open the gate.", "葡萄牙语", "Não abra o portão.", false)]
+        [DataRow("英语", "Open the gate.", "俄语", "Не открывайте ворота.", false)]
+        [DataRow("英语", "Open the gate.", "阿拉伯语", "لا تفتح الباب.", false)]
+        [DataRow("英语", "Do not open the gate.", "韩语", "문을 열지 마세요.", true)]
+        [DataRow("英语", "Do not open the gate.", "日语", "門を開けないでください。", true)]
+        [DataRow("简体中文", "请勿开门。", "英语", "Do not open the door.", true)]
+        [DataRow("英语", "Check the valve (A).", "简体中文", "检查阀门（A）。", true)]
+        [DataRow("英语", "Inspect the switch [after use].", "简体中文", "检查开关【】。", false)]
+        [DataRow("英语", "Check the valve (before use) [after cleaning].", "简体中文", "检查阀门（使用前）。", false)]
+        [DataRow("英语", "The seal is intact.", "简体中文", "（翻译失败）密封件完好。", false)]
+        [DataRow("英语", "The pump is ready.", "简体中文", "水泵已就绪未翻译", false)]
+        [DataRow("英语", "The light is on.", "简体中文", "灯亮了。（翻译已完成）", false)]
+        [DataRow("英语", "The parcel arrived.", "简体中文", "包裹到了。[Translation status: Not translated]", false)]
+        [DataRow("英语", "Store the samples (in a cool place).", "简体中文", "存放样品（阴凉处）。", true)]
+        [DataRow("英语", "Check the valve (A).", "简体中文", "检查阀门A。", true)]
+        [DataRow("英语", "Start the motor.", "简体中文", "请勿启动电机。", false)]
+        [DataRow("英语", "Do not restart the fan.", "简体中文", "重启风扇。", false)]
+        [DataRow("英语", "The gate isn't open.", "简体中文", "大门没有打开。", true)]
+        public async Task SentenceVerdict(string from, string source, string to, string reply, bool accepted)
+        {
+            var settings = Settings();
+            settings.SourceLanguage = from;
+            settings.TargetLanguage = to;
+            var handler = new Handler { Reply = _ => reply };
+            using var client = new TranslationClient(handler);
+            for (var pass = 1; pass <= 2; pass++)
+            {
+                var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                Assert.AreEqual(accepted ? reply : source, result.Text);
+                Assert.AreEqual(accepted, result.Changed);
+                Assert.AreEqual(!accepted, result.NeedsReview);
+                Assert.AreEqual(accepted && pass == 2, result.FromCache);
+                Assert.AreEqual(accepted ? 1 : pass * 2, handler.Inputs.Count);
+            }
+        }
+
+        [DataTestMethod]
         [DataRow("=", "韩语")]
         [DataRow("=", "自动检测")]
         [DataRow("＝", "韩语")]
@@ -1428,6 +1474,14 @@ namespace OfficeTranslate.Tests
         [DataRow("Check ⟦lamp⟧.", "请检查⟦灯⟧。", "请检查⟦灯⟧。")]
         public async Task AuditAccepts(string source, string expected, string? retry = null)
         {
+            // These historical rows contain information absent from the source.
+            // Exercise the original pair first, then keep the full acceptance
+            // and replay assertions with that information present in the source.
+            if (expected.Contains("（翻译已") || expected.Contains("（尚未"))
+            {
+                await SentenceVerdict("英语", source, "简体中文", expected, false);
+                source += expected.Contains("（尚未") ? " (not yet lit)" : " (translation completed)";
+            }
             var settings = Settings();
             settings.SourceLanguage = source.StartsWith("모") ? "韩语" : "英语";
             settings.Glossary = "모듈=Module\n모바일=Mobile\n회로=Circuit";

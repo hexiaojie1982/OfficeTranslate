@@ -195,6 +195,34 @@ namespace OfficeTranslate.Tests
             return Assembly.LoadFrom(path).GetType("OfficeTranslate.WordAddIn.WordTranslationService", true)!;
         }
 
+        [DataTestMethod]
+        [DataRow("Check the seal (before shipping).", "检查密封件。", false)]
+        [DataRow("Inspect the pipe [after cooling].", "检查管道。", false)]
+        [DataRow("Label the box（for export）.", "给箱子贴标签。", false)]
+        [DataRow("Check the seal (before shipping).", "检查密封件（发货前）。", true)]
+        [DataRow("Inspect the pipe [after cooling].", "检查管道【冷却后】。", true)]
+        [DataRow("Label the box（for export）.", "给箱子贴标签（出口用）。", true)]
+        public async Task WordBracketContent(string source, string reply, bool accepted)
+        {
+            var settings = PromptEchoTests.Settings();
+            var handler = new PromptEchoTests.Handler { Reply = _ => reply };
+            using var client = new TranslationClient(handler);
+            for (var pass = 1; pass <= 2; pass++)
+            {
+                var range = new TextRange(source);
+                var target = Read(CreateService(range, false, null))[0]!;
+                var result = await client.TranslateDetailedAsync(Source(target), settings, CancellationToken.None);
+                WriteResult(target, result);
+                Assert.AreEqual(accepted ? reply : source, range.Text);
+                Assert.AreEqual(accepted ? 1 : 0, range.Writes);
+                Assert.AreEqual(accepted, result.Changed);
+                Assert.AreEqual(!accepted, result.NeedsReview);
+                Assert.AreEqual(accepted ? reply : "", result.BilingualText);
+                Assert.AreEqual(accepted && pass == 2, result.FromCache);
+                Assert.AreEqual(accepted ? 1 : pass * 2, handler.Inputs.Count);
+            }
+        }
+
         [TestMethod]
         public void SelectedTextBox_WithEmptySelectionRange_ReadsAndWritesShapePreservingBaseFormat()
         {
