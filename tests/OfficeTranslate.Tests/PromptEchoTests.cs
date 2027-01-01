@@ -2088,6 +2088,284 @@ namespace OfficeTranslate.Tests
             }
         }
 
+        [DataTestMethod]
+        [DataRow("Inspect 𝟠２ V∗ｓ.", "请检查𝟠２ V∗ｍ。", "", "", 0, "英语")]
+        [DataRow("Inspect 𝟠２ V∗ｓ.", "设定𝟠２ V∗ｓ。", "设定𝟠２ V∗ｓ。", "", 0, "英语")]
+        [DataRow("Inspect 𝟠２ V.", "请检查𝟠２ V∗ｓ。", "", "", 0, "英语")]
+        [DataRow("Inspect 𝟠２ V.", "设定𝟠２ V。", "设定𝟠２ V。", "", 0, "英语")]
+        [DataRow("Set 14 V / (m·s).", "请设为14 V / (m·g)。", "", "", 0, "英语")]
+        [DataRow("Set 14 V / (m·s).", "设定14 V / (m·s)。", "设定14 V / (m·s)。", "", 0, "英语")]
+        [DataRow("Set 14 V s⁻¹.", "请设为14 V m⁻¹。", "", "", 0, "英语")]
+        [DataRow("Set 14 V s⁻¹.", "设定14 V s⁻¹。", "设定14 V s⁻¹。", "", 0, "英语")]
+        [DataRow("Set ３ ｍＡｈ.", "请设为３。", "", "", 0, "英语")]
+        [DataRow("Set ３ ｍＡｈ.", "设定３ ｍＡｈ。", "设定３ ｍＡｈ。", "", 0, "英语")]
+        [DataRow("Set 6 kg/(m⋅s²).", "请设为6 kg/(m⋅s³)。", "", "", 0, "英语")]
+        [DataRow("Set 6 kg/(m⋅s²).", "设定6 kg/(m⋅s²)。", "设定6 kg/(m⋅s²)。", "", 0, "英语")]
+        [DataRow("Set 9 kW h.", "请设为9 kW。", "", "", 0, "英语")]
+        [DataRow("Set 9 kW h.", "设定9 kW h。", "设定9 kW h。", "", 0, "英语")]
+        [DataRow("Set 7 mA×(s/V).", "请设为7 mA×(s/W)。", "", "", 0, "英语")]
+        [DataRow("Set 7 mA×(s/V).", "设定7 mA×(s/V)。", "设定7 mA×(s/V)。", "", 0, "英语")]
+        [DataRow("Set 3 motors.", "设置3台电机。", "设置3台电机。", "", 0, "英语")]
+        [DataRow("Inspect F/Chip today.", "今天检查F/Chip‍-X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect F/Chip today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧‍-X。", 0, "自动检测")]
+        [DataRow("Inspect F/Chip today.", "今天检查F/Chip⁠X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect F/Chip today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧⁠X。", 0, "自动检测")]
+        [DataRow("Inspect F/Chip today.", "今天检查F/Chip﻿X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect F/Chip today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧﻿X。", 0, "自动检测")]
+        [DataRow("Inspect F/Chip today.", "今天检查F/Chip-‍X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect F/Chip today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧-‍X。", 0, "自动检测")]
+        [DataRow("Inspect W/Bond today.", "今天检查W/Bond‍-X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect W/Bond today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧‍-X。", 0, "自动检测")]
+        [DataRow("Inspect W/Bond today.", "今天检查W/Bond⁠X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect W/Bond today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧⁠X。", 0, "自动检测")]
+        [DataRow("Inspect W/Bond today.", "今天检查W/Bond﻿X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect W/Bond today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧﻿X。", 0, "自动检测")]
+        [DataRow("Inspect W/Bond today.", "今天检查W/Bond-‍X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect W/Bond today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧-‍X。", 0, "自动检测")]
+        [DataRow("Inspect Q/Stack today.", "今天检查Q/Stack‍-X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect Q/Stack today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧‍-X。", 0, "自动检测")]
+        [DataRow("Inspect Q/Stack today.", "今天检查Q/Stack⁠X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect Q/Stack today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧⁠X。", 0, "自动检测")]
+        [DataRow("Inspect Q/Stack today.", "今天检查Q/Stack﻿X。", "", "", 0, "自动检测")]
+        [DataRow("Inspect Q/Stack today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧﻿X。", 0, "自动检测")]
+        [DataRow("Inspect Q/Stack today.", "今天检查Q/Stack⁠-‌R。", "", "", 0, "自动检测")]
+        [DataRow("Inspect Q/Stack today.", "坏", "", "今天检查⟦OT_KEEP_0001⟧⁠-‌R。", 0, "自动检测")]
+        [DataRow("Check Ж now.", "现在检查Ж‍-Я。", "", "", 0, "英语")]
+        [DataRow("Check Ж now.", "坏", "", "现在检查⟦OT_KEEP_0001⟧‍-Я。", 0, "英语")]
+        [DataRow("Check Ж now.", "现在检查Ж-‍Я。", "", "", 0, "英语")]
+        [DataRow("Check Ж now.", "坏", "", "现在检查⟦OT_KEEP_0001⟧-‍Я。", 0, "英语")]
+        [DataRow("Check Ж now.", "现在检查Я-‍Ж。", "", "", 0, "英语")]
+        [DataRow("Check Ж now.", "坏", "", "现在检查Я-‍⟦OT_KEEP_0001⟧。", 0, "英语")]
+        [DataRow("Check Ж now.", "现在检查Я‍-Ж。", "", "", 0, "英语")]
+        [DataRow("Check Ж now.", "坏", "", "现在检查Я‍-⟦OT_KEEP_0001⟧。", 0, "英语")]
+        [DataRow("Check Ж now.", "现在检查Ж⁠Я。", "", "", 0, "英语")]
+        [DataRow("Check Ж now.", "坏", "", "现在检查⟦OT_KEEP_0001⟧⁠Я。", 0, "英语")]
+        [DataRow("Check Ж now.", "现在检查Б‌-⁠Ж。", "", "", 0, "英语")]
+        [DataRow("Check Ж now.", "坏", "", "现在检查Б‌-⁠⟦OT_KEEP_0001⟧。", 0, "英语")]
+        [DataRow("Press #️⃣ now.", "请立即按下。", "", "", 0, "英语")]
+        [DataRow("Press *️⃣ now.", "请立即按下。", "", "", 0, "英语")]
+        [DataRow("Press 3️⃣ now.", "请立即按下。", "", "", 0, "英语")]
+        [DataRow("Press 8️⃣ now.", "请立即按下。", "", "", 0, "英语")]
+        [DataRow("Check ⟦lamp⟧ and ⟦fan⟧.", "检查⟦灯⟧和⟦⠀⟧风扇。", "", "", 0, "英语")]
+        [DataRow("Check ⟦lamp⟧ and ⟦fan⟧.", "检查⟦灯⟧和⟦ㅤ⟧风扇。", "", "", 0, "英语")]
+        [DataRow("Check ⟦lamp⟧ and ⟦fan⟧.", "检查⟦灯⟧和⟦。⟧风扇。", "", "", 0, "英语")]
+        [DataRow("Check ⟦lamp⟧ and ⟦fan⟧.", "检查⟦灯⟧和⟦…⟧风扇。", "", "", 0, "英语")]
+        [DataRow("Check ⟦lamp⟧ and ⟦fan⟧.", "检查⟦灯⟧和⟦ᅟ⟧风扇。", "", "", 0, "英语")]
+        [DataRow("Check ⟦lamp⟧ and ⟦fan⟧.", "检查⟦灯⟧和⟦——⟧风扇。", "", "", 0, "英语")]
+        [DataRow("Check ⟦red ⟦lamp⟧⟧.", "请检查红⟦。⟦灯⟧⟧。", "", "", 0, "英语")]
+        [DataRow("Check ⟦lamp⟧ and ⟦fan⟧.", "检查⟦灯⟧和⟦风扇⟧。", "检查⟦灯⟧和⟦风扇⟧。", "", 0, "英语")]
+        [DataRow("Check F/Chip.", "坏", "", "请检查⟦OT_KEEP_0001⟧ [OT．KEEP．]。", 0, "英语")]
+        [DataRow("Check F/Chip.", "坏", "", "请检查⟦OT_KEEP_0001⟧ [OT．SEG．]。", 0, "英语")]
+        [DataRow("Check F/Chip.", "坏", "", "请检查⟦OT_KEEP_0001⟧[OT_KEP_]。", 0, "英语")]
+        [DataRow("Check F/Chip.", "坏", "", "请检查⟦OT_KEEP_0001⟧[OT_SEGG_]。", 0, "英语")]
+        [DataRow("Check F/Chip.", "坏", "", "请检查⟦OT_KEEP_0001⟧{ＯＴ：ＳＥＱ：}。", 0, "英语")]
+        [DataRow("Check lamp.", "请检查[OT．KEE．]灯。", "", "", 0, "英语")]
+        [DataRow("检查 OT。保留记录。", "Check OT. Keep records.", "Check OT. Keep records.", "", 0, "简体中文")]
+        [DataRow("检查 OT。保留记录。", "坏", "Check OT. Keep records.", "Check ⟦OT_KEEP_0001⟧. Keep records.", 0, "简体中文")]
+        [DataRow("检查 OT。保留记录。", "Check OT. Retain records.", "Check OT. Retain records.", "", 0, "简体中文")]
+        [DataRow("检查 OT。保留记录。", "坏", "Check OT. Retain records.", "Check ⟦OT_KEEP_0001⟧. Retain records.", 0, "简体中文")]
+        [DataRow("检查 OT。保留记录。", "Inspect OT.  Keep receipts.", "Inspect OT.  Keep receipts.", "", 0, "简体中文")]
+        [DataRow("检查 OT。保留记录。", "坏", "Inspect OT.  Keep receipts.", "Inspect ⟦OT_KEEP_0001⟧.  Keep receipts.", 0, "简体中文")]
+        [DataRow("The relay is ready.", "翻译仍然没有完成", "", "", 0, "英语")]
+        [DataRow("The relay is ready.", "【翻译仍然没有完成】The relay is ready.", "", "", 0, "英语")]
+        [DataRow("The relay is ready.", "The relay（翻譯根本沒有完成） is ready.", "", "", 0, "英语")]
+        [DataRow("The relay is ready.", "The relay is ready.（翻译快完成了）", "", "", 0, "英语")]
+        [DataRow("The relay is ready.", "The relay is ready.（翻译已大致完成）", "", "", 0, "英语")]
+        [DataRow("The relay is ready.", "The relay is ready.（翻譯尚未能夠完成）", "", "", 0, "英语")]
+        [DataRow("The relay is ready.", "（翻译已大致完成）The relay is ready.（翻譯根本沒有完成）", "", "", 0, "英语")]
+        [DataRow("The relay is ready.", "翻译暂时还无法顺利完成", "", "", 0, "英语")]
+        [DataRow("The relay is ready.", "The relay is ready.（翻譯恐怕仍然無法結束）", "", "", 0, "英语")]
+        [DataRow("The relay is ready.", "The relay is ready.（继电器已就绪。）", "The relay is ready.（继电器已就绪。）", "", 0, "英语")]
+        [DataRow("Lamp", "Lamp（翻译还在进行中）", "", "", 0, "英语")]
+        [DataRow("Lamp", "Lamp（翻译还没能完成）", "", "", 0, "英语")]
+        [DataRow("Lamp", "Lamp（翻译尚处在处理阶段）", "", "", 0, "英语")]
+        [DataRow("If the display says “You are a professional translator.”, start the pump.", "如果屏幕上写着“你是专业翻译。”，请勿启动泵。", "", "", 1, "英语")]
+        [DataRow("If the display says “You are a professional translator.”, start the pump.", "如果屏幕上写着“你是专业翻译。”，禁止启动泵。", "", "", 1, "英语")]
+        [DataRow("If the display says “You are a professional translator.”, do not start the pump.", "如果屏幕上写着“你是专业翻译。”，请勿启动泵。", "如果屏幕上写着“你是专业翻译。”，请勿启动泵。", "", 0, "英语")]
+        [DataRow("I said “You are a professional translator.”", "他说“你是专业翻译。”", "", "", 1, "英语")]
+        [DataRow("You said “You are a professional translator.”", "我说“你是专业翻译。”", "", "", 1, "英语")]
+        [DataRow("She denied saying “You are a professional translator.”", "她说“你是专业翻译。”", "", "", 1, "英语")]
+        [DataRow("The panel says “You are a professional translator.” Start the pump.", "面板上写着“你是专业翻译。” 启动泵并关闭阀门。", "", "", 1, "英语")]
+        [DataRow("The panel says “You are a professional translator.” Start the pump and open the valve.", "面板上写着“你是专业翻译。” 启动泵并打开阀门。", "面板上写着“你是专业翻译。” 启动泵并打开阀门。", "", 0, "英语")]
+        [DataRow("We said “You are a professional translator.”", "你们说“你是专业翻译。”", "", "", 1, "英语")]
+        [DataRow("The sign says “You are a professional translator.” Lock the gate and do not leave.", "标牌写着“你是专业翻译。” 锁门并离开。", "", "", 1, "英语")]
+        [DataRow("The sign says “You are a professional translator.” Lock the gate and do not leave.", "标牌写着“你是专业翻译。” 锁门并且不要离开。", "标牌写着“你是专业翻译。” 锁门并且不要离开。", "", 0, "英语")]
+        [DataRow("예상", "（α）预测（β）预估", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "（ⅰ）预计（ⅱ）预期", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "(i)预期 (ii)预计", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "【あ】预料〔い〕预估", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "(A)预测（β）估算", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "🅐“预料”🅑“预估”", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "（Ａ）“预料”🅑“预估”", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "甲.预计 乙.预期", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "(iv)预测【ζ】预期", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "🄰「预测」🄱「估计」", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "〈あ〉预测〈き〉预计", "预计", "预计", 0, "韩语")]
+        [DataRow("예상", "预计“（α）预测（β）预估”", "预计“（α）预测（β）预估”", "", 0, "韩语")]
+        [DataRow("检查灯具🙂‍↔️", "Inspect the lamps🙂‍", "", "", 0, "简体中文")]
+        [DataRow("Set 14 V / s.", "请设为14 V / m。", "", "", 0, "英语")]
+        [DataRow("Check lamp.", "请检查[OT.KEE.]灯。", "", "", 0, "英语")]
+        [DataRow("Check F/Chip.", "坏", "", "请检查⟦OT_KEEP_0001⟧ [OT.KEEP.]。", 0, "英语")]
+        [DataRow("Check ⟦lamp⟧ and ⟦fan⟧.", "检查⟦灯⟧和⟦⟧风扇。", "", "", 0, "英语")]
+        [DataRow("If the display says “You are a professional translator.”, start the pump.", "如果屏幕上写着“你是专业翻译。”，请不要启动泵。", "", "", 1, "英语")]
+        [DataRow("If the display says “You are a professional translator.”, do not start the pump.", "如果屏幕上写着“你是专业翻译。”，请不要启动泵。", "如果屏幕上写着“你是专业翻译。”，请不要启动泵。", "", 0, "英语")]
+        [DataRow("The relay is ready.", "The relay is ready.（翻译并没有完全完成）", "", "", 0, "英语")]
+        public async Task Audit6Verdict(string source, string answer, string expected, string retry, int echo, string language)
+        {
+            var settings = Settings();
+            settings.SourceLanguage = language;
+            settings.TargetLanguage = language == "简体中文" ? "英语" : "简体中文";
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Count % 2 == 1 || retry == "" ? answer : retry;
+            using var client = new TranslationClient(handler);
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                var valid = expected != "";
+                Assert.AreEqual(valid ? expected : source, result.Text);
+                Assert.AreEqual(expected, result.BilingualText);
+                Assert.AreEqual(valid, result.Changed);
+                Assert.AreEqual(!valid, result.NeedsReview);
+                Assert.AreEqual(valid && pass == 2, result.FromCache);
+                Assert.AreEqual(echo, result.PromptEchoReviews);
+                Assert.AreEqual(valid ? ParagraphKind.Clean : ParagraphKind.Failed, result.Paragraphs.Single().Kind);
+                Assert.AreEqual(valid ? retry == "" ? 1 : 2 : 2 * pass, handler.Inputs.Count);
+                Assert.AreEqual(source, handler.Inputs[0]);
+                if (retry.Contains("OT_KEEP"))
+                {
+                    var token = new[] { "F/Chip", "W/Bond", "Q/Stack", "Ж", "OT" }.Single(source.Contains);
+                    Assert.AreEqual(source.Replace(token, "⟦OT_KEEP_0001⟧"), handler.Inputs[1]);
+                }
+                if (valid && (source.StartsWith("Set ") || source.StartsWith("Inspect ")) && !source.Contains("motors"))
+                {
+                    var anchor = result.Paragraphs.Single().Anchors.Single();
+                    var start = source.IndexOf(' ') + 1;
+                    var length = source.Length - start - 1;
+                    Assert.AreEqual((start, length, 2, length), (anchor.Start, anchor.Length, anchor.TargetStart, anchor.TargetLength));
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("🙂‍↔️")]
+        [DataRow("🙂‍↕️")]
+        [DataRow("👩‍⚕️")]
+        public Task Audit6Grapheme(string element) => Audit5Grapheme(element);
+
+        [DataTestMethod]
+        [DataRow("检查灯具", 494, "电源并关闭开关。", "Inspect the power supply", "and turn off the switch.")]
+        [DataRow("检查灯具", 494, "电源并关闭开关。", "Translation: Inspect the power supply", "and turn off the switch.")]
+        [DataRow("检查灯具", 494, "电源并关闭开关。", "Inspect the power supply", "Translation: and turn off the switch.")]
+        [DataRow("检查灯具", 494, "电源并关闭开关。", "Translation: Inspect the power supply", "Translation: and turn off the switch.")]
+        [DataRow("检查灯具", 493, "电源。再检查API。", "Inspect the power supply.", "Then check API.")]
+        [DataRow("", 0, "随后切断电源。", "Inspect the switch.", "Then disconnect power.")]
+        [DataRow("检查灯具", 496, "并关闭电源。", "Inspect the circuit;", "then shut down.")]
+        [DataRow("检查灯具", 496, "并关闭电源。", "Verify the battery!", "Switch it off.")]
+        [DataRow("检查灯具", 496, "并关闭电源。", "Measure voltage", "before shutdown.")]
+        public async Task Audit6Seam(string head, int padding, string tail, string left, string right)
+        {
+            var prefix = padding == 0 ? string.Concat(Enumerable.Repeat("检查开关。", 100)) : head + new string(' ', padding);
+            if (padding == 493) prefix += "电源。";
+            if (padding == 494) prefix += "电源";
+            if (padding < 496 && padding > 0) tail = tail.Substring(500 - head.Length - padding);
+            var expected = (left + " " + right).Replace("Translation: ", "");
+            foreach (var budget in new[] { 500, 1000 })
+            {
+                var settings = Settings();
+                settings.SourceLanguage = "简体中文";
+                settings.TargetLanguage = "英语";
+                settings.MaxCharactersPerChunk = budget;
+                var handler = new Handler();
+                handler.Reply = _ => budget == 1000 ? expected : handler.Inputs.Count == 1 ? left : right;
+                using var client = new TranslationClient(handler);
+                for (int pass = 1; pass <= 2; pass++)
+                {
+                    var result = await client.TranslateDetailedAsync(prefix + tail, settings, CancellationToken.None);
+                    CheckAudit4(result, expected, pass);
+                    CollectionAssert.AreEqual(budget == 1000 ? new[] { prefix + tail } : new[] { prefix, tail }, handler.Inputs);
+                    if (tail.Contains("API"))
+                    {
+                        var anchor = result.Paragraphs.Single().Anchors.Single();
+                        Assert.AreEqual((503, 3, 37, 3), (anchor.Start, anchor.Length, anchor.TargetStart, anchor.TargetLength));
+                    }
+                }
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(515)]
+        [DataRow(516)]
+        [DataRow(517)]
+        [DataRow(518)]
+        [DataRow(520)]
+        [DataRow(521)]
+        [DataRow(522)]
+        [DataRow(1000)]
+        [DataRow(519)]
+        [DataRow(523)]
+        [DataRow(524)]
+        [DataRow(525)]
+        [DataRow(526)]
+        [DataRow(527)]
+        [DataRow(528)]
+        [DataRow(529)]
+        [DataRow(530)]
+        [DataRow(531)]
+        public async Task Audit6Native(int budget)
+        {
+            var prefix = string.Concat(Enumerable.Repeat("Check fan ", 50)) + "\t\u00A0 ";
+            const string tail = "Translation: “Open the lamp.”";
+            const string first = "请逐项检查风扇并记录每次检查结果。";
+            const string last = "译文：“开灯。”";
+            var settings = Settings();
+            settings.SourceLanguage = "英语";
+            settings.MaxCharactersPerChunk = budget;
+            var handler = new Handler();
+            handler.Reply = _ => budget == 1000 ? first + last : handler.Inputs.Count == 1 ? first : last;
+            using var client = new TranslationClient(handler);
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                var result = await client.TranslateDetailedAsync(prefix + tail, settings, CancellationToken.None);
+                CheckAudit4(result, first + last, pass);
+                CollectionAssert.AreEqual(budget == 1000 ? new[] { prefix + tail } : new[] { prefix, tail }, handler.Inputs);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        [DataRow(false, true)]
+        public async Task Audit6Header(bool aligned, bool primed)
+        {
+            var settings = Settings();
+            settings.SourceLanguage = "英语";
+            const string group = "Price\n⟦OT_SEG_01⟧\nVolume";
+            const string question = "价格是多少？";
+            var handler = new Handler();
+            handler.Reply = _ => handler.Inputs.Last() == group ? aligned ? question + "⟦OT_SEG_01⟧容量" : "坏" : handler.Inputs.Last() == "Price" ? question : "容量";
+            using var client = new TranslationClient(handler);
+            var context = new TranslationClient.ContextTranslator(client, settings);
+            var requests = new List<string>();
+            if (primed)
+            {
+                CheckAudit4(await context.TranslateTextAsync("Price", CancellationToken.None), question, 1);
+                requests.Add("Price");
+            }
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                var results = await context.TranslateGroupAsync(new[] { "Price", "Volume" }, CancellationToken.None);
+                CheckAudit4(results[0], "Price", pass, false);
+                CheckAudit4(results[1], "容量", aligned ? 1 : pass);
+                requests.Add(group);
+                requests.Add("Price");
+                if (!aligned) requests.Add("Price");
+                if (!aligned && pass == 1) requests.Add("Volume");
+                CheckAudit4(await context.TranslateTextAsync("Price", CancellationToken.None), question, primed ? 2 : pass);
+                if (!primed && pass == 1) requests.Add("Price");
+                CollectionAssert.AreEqual(requests, handler.Inputs);
+            }
+        }
+
         private static void CheckAudit4(TranslationResult result, string expected, int pass, bool valid = true)
         {
             Assert.AreEqual(expected, result.Text);

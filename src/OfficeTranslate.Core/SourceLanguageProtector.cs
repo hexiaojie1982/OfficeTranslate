@@ -197,16 +197,15 @@ namespace OfficeTranslate.Core
         }
 
         private const string MarkerSeparator = @"[\s_\-:：.．＿－\u200B-\u200D\uFEFF]*";
-        // Ordinary words separated by spaces need a serial number or
-        // a protocol delimiter. Enclosures also identify unfinished stems.
         private const string WordEdge = @"[A-Za-zＡ-Ｚａ-ｚ0-9０-９]";
-        private const string Strong = @"[_＿:：.\-－\u200B-\u200D\uFEFF]";
+        private const string Strong = @"[_＿:：.．\-－\u200B-\u200D\uFEFF]";
         private const string Stem = @"(?:[KＫ](?:" + MarkerSeparator + @"[EＥ](?:" + MarkerSeparator +
             @"[EＥ](?:" + MarkerSeparator + @"[PＰ])?)?)?|[SＳ](?:" + MarkerSeparator +
             @"[EＥ](?:" + MarkerSeparator + @"[GＧ])?)?)";
         private static readonly Regex Protocol = new Regex(
             @"⟦OT_KEEP_\d+⟧|[⟦⟧]|(?<!" + WordEdge + @")[OＯ]" + MarkerSeparator +
-            @"[TＴ]" + MarkerSeparator + Stem + @"(?!" + WordEdge + @")" +
+            @"[TＴ](?![.．]\s)" + MarkerSeparator + @"(?:" + Stem + @"(?!" + WordEdge + @")|" +
+            @"(?<=" + Strong + @")[A-Za-zＡ-Ｚａ-ｚ]+(?=" + Strong + @"|\d|\s*[]］)）】>＞}｝]))" +
             @"(?:\s*" + Strong + @"\s*" + WordEdge + @"*|\s*\d+)?",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex Signal = new Regex(Strong + @"|\d");
@@ -232,10 +231,14 @@ namespace OfficeTranslate.Core
 
         private static bool Visible(string text, int first, int end)
         {
-            for (var i = first; i < end; i += SourceLanguageProtector.ScalarLength(text, i))
-                if (!char.IsWhiteSpace(text, i) && !SourceLanguageProtector.IsMark(text, i) &&
-                    !UnicodeProperties.Format(SourceLanguageProtector.Scalar(text, i)))
+            for (var index = first; index < end; index += SourceLanguageProtector.ScalarLength(text, index))
+            {
+                var value = SourceLanguageProtector.Scalar(text, index);
+                if (value == 0x115F || value == 0x1160 || value == 0x3164 || value == 0xFFA0) continue;
+                if (SourceLanguageProtector.IsLetter(text, index) || UnicodeProperties.Decimal(value) ||
+                    char.GetUnicodeCategory(text, index) == System.Globalization.UnicodeCategory.OtherSymbol && value != 0x2800)
                     return true;
+            }
             return false;
         }
 

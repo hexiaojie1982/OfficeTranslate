@@ -92,7 +92,7 @@ namespace OfficeTranslate.Core
                 {
                     token.ThrowIfCancellationRequested();
                     if (candidates == null)
-                        results[i] = await _client.TranslateDetailedAsync(texts[i], _settings, token).ConfigureAwait(false);
+                        results[i] = await _client.TranslateDetailedAsync(texts[i], _settings, token, true).ConfigureAwait(false);
                     else
                     {
                         var plan = parts[i].Plans[0];

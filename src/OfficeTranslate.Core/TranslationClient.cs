@@ -67,7 +67,11 @@ namespace OfficeTranslate.Core
             return (await TranslateDetailedAsync(text, settings, cancellationToken).ConfigureAwait(false)).Text;
         }
 
-        public async Task<TranslationResult> TranslateDetailedAsync(string text, TranslationSettings settings, CancellationToken cancellationToken)
+        public Task<TranslationResult> TranslateDetailedAsync(string text, TranslationSettings settings, CancellationToken cancellationToken) =>
+            TranslateDetailedAsync(text, settings, cancellationToken, false);
+
+        private async Task<TranslationResult> TranslateDetailedAsync(string text, TranslationSettings settings,
+            CancellationToken cancellationToken, bool header)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var glossary = new TextGlossary(settings.Glossary);
@@ -75,7 +79,7 @@ namespace OfficeTranslate.Core
             if (!SourceLanguageProtector.HasLetter(text)) return new TranslationResult(plans.Select(p => p.State(ParagraphKind.Skipped, p.Text)));
             settings.Validate();
             Configure(settings);
-            var cacheKey = TranslationSessionCache.CreateKey(settings, text);
+            var cacheKey = TranslationSessionCache.CreateKey(settings, text) + (header ? ":header" : "");
             if (TranslationSessionCache.TryGet(cacheKey, out var hit)) return hit;
 
             var results = new List<ParagraphState>();
@@ -101,7 +105,7 @@ namespace OfficeTranslate.Core
                 if (index > first + 1)
                 {
                     var block = new ProtectedTranslationText(plans.Skip(first).Take(index - first).ToArray());
-                    results.AddRange(await TranslateBlockAsync(block, settings, cancellationToken).ConfigureAwait(false));
+                    results.AddRange(await TranslateBlockAsync(block, settings, cancellationToken, header).ConfigureAwait(false));
                     continue;
                 }
                 var pieces = new List<(ParagraphPlan Plan, ParagraphState State)>();
@@ -111,7 +115,7 @@ namespace OfficeTranslate.Core
                     cancellationToken.ThrowIfCancellationRequested();
                     try
                     {
-                        pieces.Add((fragment, fragment.Local() ?? await TranslateSingleAsync(fragment, settings, cancellationToken, prompts).ConfigureAwait(false)));
+                        pieces.Add((fragment, fragment.Local() ?? await TranslateSingleAsync(fragment, settings, cancellationToken, prompts, header).ConfigureAwait(false)));
                     }
                     catch (EmptyTranslationResponseException) when (plans.Length > 1)
                     {
@@ -119,7 +123,7 @@ namespace OfficeTranslate.Core
                     }
                     if (pieces.Last().State.Kind == ParagraphKind.Failed) break;
                 }
-                results.Add(pieces.Count == 1 && pieces[0].State.Source == plan.Text ? pieces[0].State : Merge(plan, pieces, settings, prompts));
+                results.Add(pieces.Count == 1 && pieces[0].State.Source == plan.Text ? pieces[0].State : Merge(plan, pieces, settings, prompts, header));
             }
             var completed = new TranslationResult(results);
             TranslationSessionCache.TryStoreCompleted(cacheKey, text, completed, cancellationToken);
@@ -316,14 +320,14 @@ namespace OfficeTranslate.Core
             SourceLanguageProtector.IsAutomatic(settings.SourceLanguage) && plans.Any(p => p.TargetOnly) ? "" : plans[0].Language!;
 
         private async Task<ParagraphState> TranslateSingleAsync(ParagraphPlan plan, TranslationSettings settings,
-            CancellationToken token, List<PromptDescriptor>? issued = null)
+            CancellationToken token, List<PromptDescriptor>? issued = null, bool header = false)
         {
             var part = new ProtectedTranslationText(new[] { plan });
             var prompt = GetPromptDescriptor(settings, Direction(part.Plans, settings), PromptMode.Direct, part.Pairs);
             issued?.Add(prompt);
             var response = await SendTranslationRequestAsync(plan.Text, prompt, settings, token).ConfigureAwait(false);
-            var verdict = Decide(plan, response.Content, response.Truncated, prompt, settings);
-            return verdict.Accepted ? verdict.State : await RetrySingleAsync(part, settings, token, false,
+            var verdict = Decide(plan, response.Content, response.Truncated, prompt, settings, header);
+            return verdict.Accepted ? verdict.State : await RetrySingleAsync(part, settings, token, header,
                 verdict.Reason == Rejection.Empty, issued).ConfigureAwait(false);
         }
 
@@ -350,7 +354,7 @@ namespace OfficeTranslate.Core
         }
 
         private async Task<ParagraphState[]> TranslateBlockAsync(ProtectedTranslationText block, TranslationSettings settings,
-            CancellationToken token)
+            CancellationToken token, bool header)
         {
             var plans = block.Plans;
             var prompt = GetPromptDescriptor(settings, Direction(plans, settings), PromptMode.Direct, block.Pairs);
@@ -363,7 +367,7 @@ namespace OfficeTranslate.Core
                     var echo = !response.Truncated && Echo(block.OriginalText, response.Content, settings, prompt);
                     return plans.Select((p, i) => Reject(p, echo && i == 0 ? Rejection.Echo : Rejection.Structure)).ToArray();
                 }
-                return plans.Select((p, i) => Decide(p, values[i], false, prompt, settings, false,
+                return plans.Select((p, i) => Decide(p, values[i], false, prompt, settings, header,
                     retry ? block : null, i)).ToArray();
             }
 
@@ -375,7 +379,7 @@ namespace OfficeTranslate.Core
                     if (verdicts[i].Accepted) continue;
                     token.ThrowIfCancellationRequested();
                     var part = new ProtectedTranslationText(new[] { plans[i] });
-                    verdicts[i] = new Verdict(await RetrySingleAsync(part, settings, token, false).ConfigureAwait(false));
+                    verdicts[i] = new Verdict(await RetrySingleAsync(part, settings, token, header).ConfigureAwait(false));
                 }
             }
             else
@@ -384,13 +388,13 @@ namespace OfficeTranslate.Core
                 verdicts = Evaluate(true);
                 if (!verdicts.Any(v => v.Accepted || v.Reason == Rejection.Echo) &&
                     !SourceLanguageProtector.IsAutomatic(settings.SourceLanguage))
-                    return await FallbackAsync(plans, settings, token).ConfigureAwait(false);
+                    return await FallbackAsync(plans, settings, token, header).ConfigureAwait(false);
             }
             return verdicts.Select(v => v.State).ToArray();
         }
 
         private async Task<ParagraphState[]> FallbackAsync(ParagraphPlan[] plans, TranslationSettings settings,
-            CancellationToken token)
+            CancellationToken token, bool header)
         {
             var results = new List<ParagraphState>();
             foreach (var plan in plans)
@@ -398,7 +402,7 @@ namespace OfficeTranslate.Core
                 token.ThrowIfCancellationRequested();
                 var trimmed = plan.Trimmed();
                 ParagraphState result;
-                try { result = await TranslateSingleAsync(trimmed, settings, token).ConfigureAwait(false); }
+                try { result = await TranslateSingleAsync(trimmed, settings, token, header: header).ConfigureAwait(false); }
                 catch (EmptyTranslationResponseException)
                 {
                     token.ThrowIfCancellationRequested();
@@ -683,7 +687,7 @@ namespace OfficeTranslate.Core
         private static readonly Regex SecondPerson = new Regex(
             @"^(?:you\b|你(?![们們])|您|あなたは|당신은)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex Negation = new Regex(
-            @"\b(?:never|not|no|neither|without|cannot)\b|n['’]t\b|[不没沒未无無非]|从未|從未|否认|否認",
+            @"\b(?:never|not|no|neither|without|cannot)\b|n['’]t\b|[不没沒未无無非]|从未|從未|否认|否認|勿|禁止|严禁|嚴禁|切忌|莫|别|別|拒绝|拒絕|\b(?:deny|denied|denies|refused|forbid|forbidden)\b",
             StatusOptions);
         private static readonly Regex Condition = new Regex(
             @"\b(?:if|unless|provided|assuming|when|whether)\b|如果|假[如使]|若|倘|除非|只要|当.+时|當.+時|是否",
@@ -692,7 +696,7 @@ namespace OfficeTranslate.Core
             @"\b(?:say|says|said|read|reads|wrote|written|states?|mentions?|quotes?|asks?|shows?)\b|说|說|写|寫|提到|指出|表示|显示|顯示|引用|记载|記載|原话|原話|称|稱",
             StatusOptions);
         private static readonly Regex ClauseBreak = new Regex(
-            @"[,，;；.。:：!?！？]+|\b(?:then|and|but|so|also|afterwards)\b|接着|接著|然后|然後|并且|並且|以及|随后|隨後",
+            @"[,，;；.。:：!?！？]+|\b(?:then|and|but|so|also|afterwards)\b|接着|接著|然后|然後|并且|並且|并|並|以及|随后|隨後",
             StatusOptions);
         private static readonly Regex NegativeCondition = new Regex(@"\bunless\b|除非|若非|如果不|如果沒|如果没", StatusOptions);
         private static readonly Regex Attribution = new Regex(
@@ -726,6 +730,14 @@ namespace OfficeTranslate.Core
                 SameClauses(source.Substring(sourceStart), candidate.Substring(targetStart), false);
         }
 
+        private static int Speaker(string clause)
+        {
+            if (Regex.IsMatch(clause, @"^(?:I|we)\b|^我", StatusOptions)) return 1;
+            if (SecondPerson.IsMatch(clause) || Regex.IsMatch(clause, @"^你[们們]")) return 2;
+            if (Regex.IsMatch(clause, @"^(?:he|she|they)\b|^[他她它]", StatusOptions)) return 3;
+            return 0;
+        }
+
         private static bool SameClauses(string source, string candidate, bool beforeQuote)
         {
             string[] Clauses(string text) => ClauseBreak.Split(text)
@@ -743,7 +755,7 @@ namespace OfficeTranslate.Core
                     NegativeCondition.IsMatch(a) != NegativeCondition.IsMatch(b)) return false;
                 if (beforeQuote && i == original.Length - 1 && Reporting.IsMatch(a))
                 {
-                    if (!Reporting.IsMatch(b)) return false;
+                    if (!Reporting.IsMatch(b) || Speaker(a) != Speaker(b)) return false;
                 }
                 else if (Attribution.IsMatch(b)) return false;
             }
@@ -781,8 +793,6 @@ namespace OfficeTranslate.Core
             return prefix + candidate.Substring(bodyStart).TrimEnd();
         }
 
-        // Time, polarity, aspect and degree can occur in sequence on
-        // either side of the process noun. A modifier alone is not a result.
         private const string StatusTime =
             @"(?:(?:到|截至|直至|直到|至)(?:现在|現在|目前|今天|今日|此刻|[这這]一刻|此时|此時)(?:[为為]止)?|迄今(?:[为為]止)?|至今|目前|现在|現在)";
         private const string StatusModifier =
@@ -790,10 +800,10 @@ namespace OfficeTranslate.Core
             @"已然|已(?:经|經)?|刚刚?|剛剛?|尚在|仍在|尚|还|還|仍|暂|暫|一直|依然|未能?|没有?|沒有?|" +
             @"无法|無法|不能|不|正在|正常|正确|正確|正式|正|顺利|順利|成功地?|完全|充分|全部|彻底|徹底|部分|基本(?:上)?|" +
             @"即将|即將|快要|终于|終於|最终|最終|圆满|圓滿|及时|及時)";
-        private const string StatusOutcome = @"(?:失败|失敗|完成|成功|结束|結束|完毕|完畢)";
+        private const string StatusOutcome = @"(?:失败|失敗|完成|成功|结束|結束|完毕|完畢|进行中|進行中|处理中|處理中|处理阶段|處理階段|中)";
         private const string StatusPhrase =
-            @"(?:" + StatusModifier + @"*翻[译譯](?:工作|任务|任務|过程|過程|处理|處理)?" + StatusModifier + @"*" + StatusOutcome + @"(?:了|啦|过|過|呢|啊)*|" +
-            StatusModifier + @"+翻[译譯]|翻[译譯](?:中|进行中|進行中)|" +
+            @"(?:" + StatusModifier + @"*翻[译譯][\p{L}]{0,24}?" + StatusOutcome + @"(?:了|啦|过|過|呢|啊)*|" +
+            StatusModifier + @"+翻[译譯]|" +
             @"(?:(?:暂|暫|尚|仍)?[无無]|没有|沒有|未有)(?:[译譯]文|翻[译譯](?:结果|結果)?)|" +
             @"(?:[译譯]文|翻[译譯](?:结果|結果))" + StatusModifier + @"*(?:生成|产出|產出|提供|输出|輸出|完成|就绪|就緒)了?|" +
             StatusModifier + @"*完成(?:了)?翻[译譯]|好的|收到|ok|okay|done|yes|sorry|untranslated|" +
@@ -894,17 +904,15 @@ namespace OfficeTranslate.Core
             new Regex(@"、")
         };
 
-        private const string LabelValue = @"(?:\d+|[Ⅰ-Ⅻ]|[A-Za-zＡ-Ｚａ-ｚ가-힣ㄱ-ㅎ]|[一二三四五六七八九十百]+|[\u3400-\u9fff])";
-        // Unicode 16 enclosed alphanumerics, dingbat ordinals and
-        // enclosed CJK letters/numbers. Exclude unit and corporate symbols.
+        private const string LabelValue = @"(?:[\p{L}\p{N}]|\p{Nd}+|[ivxlcdmIVXLCDM]+|[一二三四五六七八九十百]+)";
         private const string Enclosed =
-            @"[\u2460-\u24FF\u2776-\u2793\u3200-\u321E\u3220-\u3229\u3251-\u327E\u3280-\u3289\u32B1-\u32BF\u32D0-\u32FE]";
+            @"(?:[\u2460-\u24FF\u2776-\u2793\u3200-\u321E\u3220-\u3229\u3251-\u327E\u3280-\u3289\u32B1-\u32BF\u32D0-\u32FE]|\uD83C[\uDD00-\uDD2E\uDD30-\uDD6B\uDD70-\uDDAC])";
         private static readonly string BracketLabels = string.Join("|",
-            "（(【[［〔〖〘〚".Select((ch, i) => Regex.Escape(ch.ToString()) + @"\s*" + LabelValue +
-                @"\s*" + Regex.Escape("）)】]］〕〗〙〛"[i].ToString())));
+            "（(【[［〔〖〘〚〈".Select((ch, index) => Regex.Escape(ch.ToString()) + @"\s*" + LabelValue +
+                @"\s*" + Regex.Escape("）)】]］〕〗〙〛〉"[index].ToString())));
         private static readonly Regex HeadLabel = new Regex(@"\G(?:" + Enclosed + "|" + BracketLabels + ")");
         private static readonly Regex ChoiceNumbers = new Regex(Enclosed + "|" + BracketLabels +
-            @"|(?:^|\s)[0-9Ａ-Ｚa-zA-Z]+[.、)）]\s*(?=\S)");
+            @"|(?:^|\s)" + LabelValue + @"[.．、)）]\s*(?=\S)");
 
         private static int NumberedItems(string text)
         {
@@ -1001,7 +1009,9 @@ namespace OfficeTranslate.Core
             if (right.Leading.Length > 0) return right.Leading;
             bool sourceSpace = left.Source.Length != left.Source.TrimEnd().Length ||
                 right.Source.Length != right.Source.TrimStart().Length;
-            return sourceSpace && (!IsCjkTargetLanguage(target) || right.Wrapped) ? " " : "";
+            if (IsCjkTargetLanguage(target)) return sourceSpace && right.Wrapped ? " " : "";
+            return sourceSpace || char.IsLetterOrDigit(first) && (char.IsLetterOrDigit(last) || ".;:!?)]}”’".IndexOf(last) >= 0)
+                ? " " : "";
         }
 
         private static string PadParagraph(ParagraphPlan plan, string text, ref int start, ref Anchor[]? anchors)
@@ -1015,7 +1025,7 @@ namespace OfficeTranslate.Core
         }
 
         private static ParagraphState Merge(ParagraphPlan plan, List<(ParagraphPlan Plan, ParagraphState State)> pieces,
-            TranslationSettings settings, List<PromptDescriptor> prompts)
+            TranslationSettings settings, List<PromptDescriptor> prompts, bool header)
         {
             if (pieces.Any(p => p.State.Kind == ParagraphKind.Failed))
                 return plan.State(ParagraphKind.Failed, plan.Text, echoes: pieces.Sum(p => p.State.Echoes));
@@ -1043,6 +1053,8 @@ namespace OfficeTranslate.Core
                 previous = piece;
             }
             var merged = text.ToString();
+            if (ParagraphPlan.BodyLabelSpans(merged, 0).Length != plan.BodyLabels.Length + plan.LabelsAtStart.Count)
+                return plan.State(ParagraphKind.Failed, plan.Text);
             foreach (var (sourceLabel, position) in native)
                 if (!plan.BodyLabels.Contains(sourceLabel) || !ParagraphPlan.Labels(merged, position, out _).Any())
                     return plan.State(ParagraphKind.Failed, plan.Text);
@@ -1050,7 +1062,7 @@ namespace OfficeTranslate.Core
             if (labels.Count != plan.LabelsAtStart.Count) return plan.State(ParagraphKind.Failed, plan.Text);
             Anchor[]? bound = anchors.ToArray();
             merged = PadParagraph(plan, merged, ref start, ref bound);
-            var state = Adjudicate(plan, merged, start, settings, prompts, false, bound, false).State;
+            var state = Adjudicate(plan, merged, start, settings, prompts, header, bound, false).State;
             if (state.Kind == ParagraphKind.Clean && pieces.Any(p => p.State.Kind == ParagraphKind.Warning))
                 return plan.State(ParagraphKind.Warning, state.Text, state.Anchors.ToArray());
             return state;
