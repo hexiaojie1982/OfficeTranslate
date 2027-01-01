@@ -6,14 +6,29 @@ using System.Threading.Tasks;
 
 namespace OfficeTranslate.Core
 {
+    internal readonly struct HeaderPosition
+    {
+        private readonly object _region;
+        private readonly int _column;
+
+        internal HeaderPosition(object region, int column)
+        {
+            _region = region;
+            _column = column;
+        }
+
+        internal bool Follows(HeaderPosition previous) =>
+            _region != null && Equals(_region, previous._region) && _column == previous._column + 1;
+    }
+
     // Text is a snapshot; the write delegate is invoked only on the Office STA.
     internal sealed class WordTextTarget
     {
         public WordTextTarget(string text, Action<string> write)
             : this(new FormattedText(text), result => write(result.Text.TrimEnd('\r', '\a'))) { }
-        public WordTextTarget(FormattedText content, Action<TranslationResult> write, bool adjacent = true)
-        { Content = content; Write = write; Adjacent = adjacent; }
-        public bool Adjacent { get; }
+        public WordTextTarget(FormattedText content, Action<TranslationResult> write, HeaderPosition header = default)
+        { Content = content; Write = write; Header = header; }
+        public HeaderPosition Header { get; }
         public FormattedText Content { get; }
         public Action<TranslationResult> Write { get; }
     }
@@ -74,7 +89,7 @@ namespace OfficeTranslate.Core
                         while (next < targets.Count && pending.Count < settings.MaxParallelTextBlocks)
                         {
                             var count = context?.GroupSize(next, targets.Count, i => targets[i].Content.MergeableText,
-                                i => targets[i].Adjacent) ?? 1;
+                                i => targets[i].Header.Follows(targets[i - 1].Header)) ?? 1;
                             pending.Enqueue(StartAsync(next, count));
                             next += count;
                         }

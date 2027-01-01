@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
@@ -59,7 +60,7 @@ namespace OfficeTranslate.Tests
         public async Task WholeProtectionFailure_ThreeParagraphsTranslateWithoutReview(ProviderKind provider)
         {
             var source = string.Join("\r", Sources);
-            var handler = new Handler(provider, (input, call) => call <= 2 ? WholeFailure(input) : ParagraphOutput(input));
+            var handler = new Handler(provider, (input, call) => call == 1 ? "段界丢失" : call == 2 ? BrokenTokens : ParagraphOutput(input));
             using (var client = new TranslationClient(handler))
             {
                 var settings = Settings(provider);
@@ -119,6 +120,64 @@ namespace OfficeTranslate.Tests
                 Assert.AreEqual(5, handler.Inputs.Count);
                 Assert.AreEqual(2, result.FallbackTranslatedParagraphs);
                 Assert.IsFalse(result.NeedsReview);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task FailedWholeBlockBeforeLocalTermProjectsOnlyTranslatedParagraph(bool bilingual)
+        {
+            const string source = "First line\rSecond line\rTEST";
+            const string replaced = "First line\rSecond line\r新名";
+            var settings = Settings(source: "自动检测");
+            settings.Glossary = "TEST=新名";
+            var handler = new Handler(settings.Provider, (_, call) => "按目标语言自然调整语序");
+            using (var client = new TranslationClient(handler))
+            {
+                for (var pass = 1; pass <= 2; pass++)
+                {
+                    var spans = new List<(int, int, int)>();
+                    var content = new FormattedText(source);
+                    content.AddRun(11, (start, length) => spans.Add((start, length, 1)));
+                    content.AddRun(23, (start, length) => spans.Add((start, length, 2)));
+                    content.AddRun(source.Length, (start, length) => spans.Add((start, length, 3)));
+                    var result = await content.TranslateAsync((text, token) =>
+                        client.TranslateDetailedAsync(text, settings, token), CancellationToken.None);
+                    Assert.AreEqual(replaced, result.Text);
+                    Assert.AreEqual("新名", result.BilingualText);
+                    CollectionAssert.AreEqual(new[] { false, false, true }, result.ChangedParagraphs);
+                    Assert.IsTrue(result.Partial && result.Changed && result.NeedsReview);
+                    Assert.IsFalse(result.FromCache);
+                    Assert.AreEqual(1, result.PromptEchoReviews);
+                    Assert.AreEqual(pass * 2, handler.Inputs.Count);
+                    Assert.AreEqual("First line\rSecond line", handler.Inputs[2 * pass - 2]);
+                    Assert.AreEqual("First line⟦OT_KEEP_0001⟧Second line", handler.Inputs[2 * pass - 1]);
+                    var prefix = bilingual ? source + "\r" : "";
+                    var body = bilingual ? result.BilingualText : result.Text;
+                    Assert.AreEqual(bilingual ? source + "\r新名" : replaced, prefix + body);
+                    content.Apply(result, body.Length, prefix.Length, restoreSource: false);
+                    CollectionAssert.AreEqual(bilingual ? new[] { (28, 2, 3) } :
+                        new[] { (0, 11, 1), (11, 12, 2), (23, 2, 3) }, spans);
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task AlignedBlockRetriesOnlyFailedMiddleAndOmitsItFromBilingualText()
+        {
+            var source = string.Join("\r\n", Sources);
+            var handler = new Handler(ProviderKind.OpenAiCompatible, (input, call) =>
+                call == 1 ? Outputs[0] + "\r\n" + Sources[1] + "\r\n" + Outputs[2] : "请翻译以下内容");
+            using (var client = new TranslationClient(handler))
+            {
+                var result = await client.TranslateDetailedAsync(source, Settings(), CancellationToken.None);
+                Assert.AreEqual(Outputs[0] + "\r\n" + Sources[1] + "\r\n" + Outputs[2], result.Text);
+                Assert.AreEqual(Outputs[0] + "\r\n" + Outputs[2], result.BilingualText);
+                Assert.IsTrue(result.Partial && result.NeedsReview);
+                Assert.AreEqual(1, result.PromptEchoReviews);
+                Assert.AreEqual(2, handler.Inputs.Count);
+                Assert.IsFalse(handler.Inputs[1].Contains("SESS"));
             }
         }
 
@@ -219,12 +278,12 @@ namespace OfficeTranslate.Tests
         [TestMethod]
         public async Task FullyProtectedParagraph_RemainsExactWithoutRequestOrReview()
         {
-            var handler = new Handler(ProviderKind.OpenAiCompatible, (input, call) => call <= 2 ? WholeFailure(input) : ParagraphOutput(input));
+            var handler = new Handler(ProviderKind.OpenAiCompatible, (input, call) => ParagraphOutput(input));
             using (var client = new TranslationClient(handler))
             {
                 var result = await client.TranslateDetailedAsync(Sources[0] + "\rOnly English\r" + Sources[1], Settings(), CancellationToken.None);
                 Assert.AreEqual(Outputs[0] + "\rOnly English\r" + Outputs[1], result.Text);
-                Assert.IsFalse(result.NeedsReview); Assert.AreEqual(4, handler.Inputs.Count);
+                Assert.IsFalse(result.NeedsReview); Assert.AreEqual(2, handler.Inputs.Count);
             }
         }
 
@@ -234,7 +293,7 @@ namespace OfficeTranslate.Tests
             using (var cancellation = new CancellationTokenSource())
             {
                 var handler = new Handler(ProviderKind.OpenAiCompatible, (input, call) => {
-                    if (call <= 2) return WholeFailure(input);
+                    if (call <= 2) return BrokenTokens;
                     cancellation.Cancel(); return Outputs[0]; });
                 using (var client = new TranslationClient(handler))
                     await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => client.TranslateDetailedAsync(string.Join("\r", Sources), Settings(), cancellation.Token));
@@ -328,6 +387,93 @@ namespace OfficeTranslate.Tests
                     await Assert.ThrowsExceptionAsync<OperationCanceledException>(() => client.TranslateDetailedAsync(
                         Sources[0] + "\r" + PureMiddle + "\r" + Sources[2], Settings(provider), cancellation.Token));
                 Assert.AreEqual(5, handler.Inputs.Count); Assert.IsFalse(handler.Inputs.Contains(Sources[2]));
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow("18-06", "The lamp is ready.\rThe fan is ready.", "灯已就绪。\rThe fan is ready.", "灯已就绪。", true)]
+        [DataRow("18-08", "W/Bond\rW/Bond", "W/Bond\rW/Bond", "", false)]
+        public async Task AlignedRecoveryAndSameReplay(string id, string source, string replacement, string bilingual, bool partial)
+        {
+            var settings = Settings(source: "自动检测");
+            var handler = new Handler(settings.Provider, (_, call) => !partial ? "W/Bond（金线键合）\rW/Bond（金线键合）" :
+                call % 2 == 1 ? "丢失段界" : "灯已就绪。⟦OT_KEEP_0001⟧按目标语言自然调整语序");
+            using (var client = new TranslationClient(handler))
+            {
+                for (var pass = 1; pass <= 2; pass++)
+                {
+                    var result = await client.TranslateDetailedAsync(source, settings, CancellationToken.None);
+                    Assert.AreEqual(replacement, result.Text, id);
+                    CollectionAssert.AreEqual(partial ? new[] { ParagraphKind.Clean, ParagraphKind.Failed } :
+                        new[] { ParagraphKind.ModelSame, ParagraphKind.ModelSame }, result.Paragraphs.Select(p => p.Kind).ToArray());
+                    Assert.AreEqual(bilingual, result.BilingualText);
+                    CollectionAssert.AreEqual(new[] { partial, false }, result.ChangedParagraphs);
+                    Assert.AreEqual(partial, result.Changed);
+                    Assert.AreEqual(partial, result.Partial);
+                    Assert.AreEqual(partial, result.NeedsReview);
+                    Assert.AreEqual(!partial && pass == 2, result.FromCache);
+                    Assert.AreEqual(partial ? 1 : 0, result.PromptEchoReviews);
+                    Assert.AreEqual(partial ? pass * 2 : 1, handler.Inputs.Count);
+                    Assert.AreEqual(source, handler.Inputs[0]);
+                    if (partial) Assert.AreEqual(source.Replace("\r", "⟦OT_KEEP_0001⟧"), handler.Inputs[pass * 2 - 1]);
+                }
+            }
+        }
+
+        [TestMethod]
+        public void CombineIsAssociativeAcrossParagraphStates()
+        {
+            var states = new[] { ParagraphKind.Clean, ParagraphKind.ModelSame, ParagraphKind.LocalSame,
+                ParagraphKind.Skipped, ParagraphKind.Warning, ParagraphKind.Failed };
+            for (var position = 0; position < states.Length; position++)
+            {
+                var order = states.Where(k => k != ParagraphKind.Failed).ToList();
+                order.Insert(position, ParagraphKind.Failed);
+                var items = order.Select((k, i) =>
+                {
+                    var source = k == ParagraphKind.Skipped ? "" : "S" + i;
+                    var output = k == ParagraphKind.Clean ? "译" : k == ParagraphKind.Warning ? "待查" : source;
+                    return new TranslationResult(new[] { new ParagraphState(i, "", source, output, k,
+                        echoes: k == ParagraphKind.Failed ? 1 : 0) });
+                }).ToList();
+                TranslationResult Join(List<TranslationResult> entries) =>
+                    FormattedText.Combine(string.Join("\r", entries.Select(r => r.Text)), entries);
+                var left = items.Aggregate((a, b) => Join(new List<TranslationResult> { a, b }));
+                var right = items.AsEnumerable().Reverse().Aggregate((a, b) => Join(new List<TranslationResult> { b, a }));
+                foreach (var result in new[] { left, right, Join(items) })
+                {
+                    Assert.AreEqual(string.Join("\r", items.Select(r => r.Text)), result.Text);
+                    Assert.AreEqual("译\r待查", result.BilingualText);
+                    Assert.IsTrue(result.Changed && result.NeedsReview && result.Partial);
+                    Assert.AreEqual(1, result.PromptEchoReviews);
+                    CollectionAssert.AreEqual(order, result.Paragraphs.Select(p => p.Kind).ToArray());
+                    Assert.IsFalse(result.FromCache);
+                }
+            }
+        }
+
+        [TestMethod]
+        public async Task AlignedProtectionFailureIsLocalToItsOwner()
+        {
+            var settings = Settings(source: "简体中文");
+            settings.TargetLanguage = "英语";
+            var handler = new Handler(settings.Provider, (_, call) => call % 2 == 1 ? "Lost." :
+                "Start ⟦OT_KEEP_0001⟧.⟦OT_KEEP_0002⟧Stop SDK.");
+            using (var client = new TranslationClient(handler))
+            {
+                for (var pass = 1; pass <= 2; pass++)
+                {
+                    var result = await client.TranslateDetailedAsync("用API启动\r用SDK停止", settings, CancellationToken.None);
+                    Assert.AreEqual("Start API.\r用SDK停止", result.Text);
+                    Assert.AreEqual("Start API.", result.BilingualText);
+                    CollectionAssert.AreEqual(new[] { ParagraphKind.Clean, ParagraphKind.Failed },
+                        result.Paragraphs.Select(p => p.Kind).ToArray());
+                    Assert.IsTrue(result.Partial && result.NeedsReview);
+                    Assert.IsFalse(result.FromCache);
+                    Assert.AreEqual(0, result.PromptEchoReviews);
+                    Assert.AreEqual(2 * pass, handler.Inputs.Count);
+                    Assert.AreEqual("用⟦OT_KEEP_0001⟧启动⟦OT_KEEP_0002⟧用⟦OT_KEEP_0003⟧停止", handler.Inputs.Last());
+                }
             }
         }
     }

@@ -27,6 +27,33 @@ namespace OfficeTranslate.Tests
                         excel.Visible = false; excel.DisplayAlerts = false; excel.EnableEvents = false;
                         workbook = excel.Workbooks.Add();
                     });
+                    const string source = "Start\n\n";
+                    var handler = new PromptEchoTests.Handler { Reply = _ => "开始" };
+                    var settings = PromptEchoTests.Settings();
+                    settings.BilingualMode = bilingual;
+                    using (var client = new TranslationClient(handler))
+                    {
+                        var targets = await pump.Dispatcher.InvokeAsync(() =>
+                        {
+                            dynamic cell = ((dynamic)workbook!).Worksheets[1].Range["A1"];
+                            cell.Value2 = source;
+                            var method = DocumentChatHostTests.Host("Excel").GetType("OfficeTranslate.ExcelAddIn.ExcelTranslationService", true)!
+                                .GetMethod("ReadRangeTargets", BindingFlags.NonPublic | BindingFlags.Static)!;
+                            return (List<ExcelTextTarget>)method.Invoke(null, new object[] { cell })!;
+                        });
+                        Assert.AreEqual(source, targets[0].Text);
+                        await ExcelTextTranslation.RunAsync(targets, settings, new TranslationTaskSummary(1),
+                            (text, token) => client.TranslateDetailedAsync(text, settings, token), CancellationToken.None,
+                            _ => { }, pump.Dispatcher);
+                        CollectionAssert.AreEqual(new[] { "Start" }, handler.Inputs);
+                        await pump.Dispatcher.InvokeAsync(() =>
+                        {
+                            dynamic cell = ((dynamic)workbook!).Worksheets[1].Range["A1"];
+                            Assert.AreEqual(bilingual ? source + Environment.NewLine + "开始" : "开始\n\n", (string)cell.Value2);
+                            Assert.IsFalse((bool)cell.HasFormula);
+                            Assert.IsTrue((bool)cell.WrapText);
+                        });
+                    }
                     foreach (var translation in new[] { "=2+2", "+2+2", "-2+2", "@SUM(A1:A2)", "正常译文", "00123", "1/2", "'leading quote" })
                     {
                         var targets = await pump.Dispatcher.InvokeAsync(() => {

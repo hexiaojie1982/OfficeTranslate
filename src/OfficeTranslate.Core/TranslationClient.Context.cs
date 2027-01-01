@@ -28,70 +28,24 @@ namespace OfficeTranslate.Core
 
             private static string Marker(int index) => $"⟦OT_SEG_{index:D2}⟧";
 
-            internal Dictionary<int, (int Length, string Target)>? MatchTerms(string text)
-            {
-                var matches = _glossary.MatchTerms(text);
-                if (matches != null && !SourceLanguageProtector.IsAutomatic(_settings.SourceLanguage) &&
-                    !SourceLanguageProtector.ContainsSourceLetter(text, _settings.SourceLanguage))
-                    return null;
-                return matches;
-            }
-
             private string? Language(string? text, out int length)
             {
                 length = 0;
                 if (text == null || text.Length >= 20 || text.Contains("OT_SEG") ||
-                    ParagraphSeparators.IsMatch(text) || _glossary.TargetFor(text.Trim()) != null)
-                    return null;
-
-                var detected = SourceLanguageProtector.DetectSourceLanguage(text);
+                    ParagraphSeparators.IsMatch(text) || Regex.IsMatch(text, @"[。！？!?；;]|\.(?:\s|$)")) return null;
+                var plan = Plan(text);
+                if (plan.Local() != null) return null;
+                var detected = plan.Detected;
                 if (detected == null || !SourceLanguageProtector.IsAutomatic(_settings.SourceLanguage) &&
                     detected != _settings.SourceLanguage) return null;
-
-                var part = Protect(text.Trim(), detected);
-                if (part.IsFullyProtected) return null;
-                if (part.HasGlossaryTerms)
-                {
-                    var prose = part.RestoreOriginal(omitGlossary: true);
-                    if (!HasLetters(prose) || SourceLanguageProtector.Protect(prose, detected).IsFullyProtected)
-                        return null;
-                }
-                length = RequestText(part).Length;
+                length = plan.Text.Length;
                 return detected;
             }
 
-            // Word selections and shape text can contain several paragraphs in
-            // one formatting run. Keep the original paragraph marks outside the
-            // request and use the existing path for spans without a group.
-            internal async Task<TranslationResult> TranslateTextAsync(string text, CancellationToken token)
-            {
-                if (!ParagraphSeparators.IsMatch(text))
-                    return await _client.TranslateDetailedAsync(text, _settings, token).ConfigureAwait(false);
+            private ParagraphPlan Plan(string text) => new ParagraphPlan(text.Trim(), _settings.SourceLanguage, _glossary);
 
-                var pieces = ParagraphSeparators.Split(text);
-                var count = (pieces.Length + 1) / 2;
-                var output = new StringBuilder();
-                var results = new List<TranslationResult>();
-                for (var i = 0; i < count;)
-                {
-                    token.ThrowIfCancellationRequested();
-                    var size = GroupSize(i, count, index => pieces[2 * index]);
-                    var texts = new string[size];
-                    for (var j = 0; j < size; j++) texts[j] = pieces[2 * (i + j)];
-                    var group = await TranslateGroupAsync(texts, token).ConfigureAwait(false);
-                    for (var j = 0; j < size; j++)
-                    {
-                        if (i + j > 0) output.Append(pieces[2 * (i + j) - 1]);
-                        output.Append(group[j].Text);
-                        results.Add(group[j]);
-                    }
-                    i += size;
-                }
-                return FormattedText.Combine(output.ToString(), results);
-            }
-
-            private ProtectedTranslationText Protect(string text, string language) =>
-                SourceLanguageProtector.Protect(text, language, _glossary.MatchTerms(text));
+            internal Task<TranslationResult> TranslateTextAsync(string text, CancellationToken token) =>
+                _client.TranslateDetailedAsync(text, _settings, token);
 
             internal int GroupSize(int start, int count, Func<int, string?> read, Func<int, bool>? adjacent = null)
             {
@@ -116,13 +70,20 @@ namespace OfficeTranslate.Core
                     return new[] { await _client.TranslateDetailedAsync(texts[0], _settings, token).ConfigureAwait(false) };
                 _settings.Validate();
                 _client.Configure(_settings);
-                var language = Language(texts[0], out _)!;
-                var parts = texts.Select(text => Protect(text.Trim(), language)).ToArray();
+                if (GroupSize(0, texts.Length, i => texts[i]) != texts.Length)
+                {
+                    var separate = new TranslationResult[texts.Length];
+                    for (var i = 0; i < texts.Length; i++)
+                        separate[i] = await TranslateTextAsync(texts[i], token).ConfigureAwait(false);
+                    return separate;
+                }
+                var parts = texts.Select(text => new ProtectedTranslationText(new[] { Plan(text) })).ToArray();
                 var input = new StringBuilder(RequestText(parts[0]));
                 for (var i = 1; i < parts.Length; i++)
                     input.Append('\n').Append(Marker(i)).Append('\n').Append(RequestText(parts[i]));
 
-                var prompt = GetPromptDescriptor(_settings, language, PromptMode.Context);
+                var direction = Direction(parts.SelectMany(p => p.Plans).ToArray(), _settings);
+                var prompt = GetPromptDescriptor(_settings, direction, PromptMode.Context, parts.SelectMany(p => p.Pairs));
                 var response = await _client.SendTranslationRequestAsync(input.ToString(), prompt, _settings, token)
                     .ConfigureAwait(false);
                 var candidates = response.Truncated ? null : SplitResponse(response.Content, parts.Length);
@@ -131,23 +92,21 @@ namespace OfficeTranslate.Core
                 {
                     token.ThrowIfCancellationRequested();
                     if (candidates == null)
-                        results[i] = await _client.TranslateDetailedAsync(texts[i], _settings, token).ConfigureAwait(false);
+                        results[i] = await _client.TranslateDetailedAsync(texts[i], _settings, token, true).ConfigureAwait(false);
                     else
-                        results[i] = await ValidatePartAsync(parts[i], candidates[i], language, token).ConfigureAwait(false);
-                    if (candidates != null && texts[i].Length != parts[i].OriginalText.Length)
                     {
-                        var result = results[i];
-                        var leading = texts[i].Length - texts[i].TrimStart().Length;
-                        var trailing = leading + parts[i].OriginalText.Length;
-                        var padded = texts[i].Substring(0, leading) + result.Text + texts[i].Substring(trailing);
-                        results[i] = FormattedText.Combine(padded, new List<TranslationResult> { result });
+                        var plan = parts[i].Plans[0];
+                        var verdict = Decide(plan, candidates[i], false, prompt, _settings, true);
+                        var state = verdict.Accepted ? verdict.State :
+                            await _client.RetrySingleAsync(parts[i], _settings, token, true).ConfigureAwait(false);
+                        results[i] = new TranslationResult(new[] { state.Pad(texts[i], false) });
                     }
                 }
                 return results;
             }
 
             private static string RequestText(ProtectedTranslationText part) =>
-                part.HasGlossaryTerms ? part.Text : part.OriginalText;
+                part.OriginalText;
 
             private static string[]? SplitResponse(string output, int count)
             {
@@ -164,37 +123,6 @@ namespace OfficeTranslate.Core
                 return result;
             }
 
-            private async Task<TranslationResult> ValidatePartAsync(ProtectedTranslationText part, string output,
-                string language, CancellationToken token)
-            {
-                var candidate = StripTranslationPrefix(output);
-                var original = part.OriginalText;
-                if (!AddsQuestion(original, candidate) && !IsPromptEcho(original, candidate, _settings))
-                {
-                    if (part.HasGlossaryTerms)
-                    {
-                        var accepted = AcceptGlossaryTranslation(part, candidate, _settings);
-                        if (accepted != null) return accepted;
-                    }
-                    else if (part.PreservesProtectedSegmentsInOrder(candidate))
-                    {
-                        var accepted = AcceptTranslation(original, candidate, _settings);
-                        if (accepted != null) return accepted;
-                    }
-                }
-
-                // The shared request was the first attempt. Retry only the failed part.
-                if (part.HasGlossaryTerms)
-                    return await _client.TranslateGlossaryChunkAsync(part, language, _settings, token, firstAttempt: 1)
-                        .ConfigureAwait(false);
-                var retried = await _client.RetryUnchangedChunkAsync(original, part, language, _settings, token)
-                    .ConfigureAwait(false);
-                return AddsQuestion(original, retried.Text) ? TranslationResult.Unchanged(original) : retried;
-            }
-
-            private static bool AddsQuestion(string original, string candidate) =>
-                (candidate.Contains("?") || candidate.Contains("？")) &&
-                !original.Contains("?") && !original.Contains("？");
         }
     }
 }

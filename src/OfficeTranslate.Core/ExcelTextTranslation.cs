@@ -10,16 +10,16 @@ namespace OfficeTranslate.Core
     internal sealed class ExcelTextTarget
     {
         private readonly Action<string, bool> _write;
-        public ExcelTextTarget(string text, Action<string, bool> write, Func<FormattedText>? capture = null, bool adjacent = true)
+        public ExcelTextTarget(string text, Action<string, bool> write, Func<FormattedText>? capture = null, HeaderPosition header = default)
         {
             Text = text;
-            Adjacent = adjacent;
+            Header = header;
             _write = write;
             Capture = capture ?? (() => new FormattedText(text));
         }
         public Func<FormattedText> Capture { get; }
         public string Text { get; }
-        public bool Adjacent { get; }
+        public HeaderPosition Header { get; }
         public void Write(string value, bool bilingual) => _write(value, bilingual);
     }
 
@@ -74,7 +74,7 @@ namespace OfficeTranslate.Core
                                 var result = results[i];
                                 if (result.Changed)
                                 {
-                                    var translated = result.Text.TrimEnd('\r', '\n');
+                                    var translated = settings.BilingualMode ? result.BilingualText : result.Text;
                                     var prefix = settings.BilingualMode ? target.Text + Environment.NewLine : "";
                                     target.Write(prefix + translated, settings.BilingualMode);
                                     content.Apply(result, translated.Length, prefix.Length);
@@ -109,7 +109,7 @@ namespace OfficeTranslate.Core
                         // Retain only in-flight tasks, even for very large worksheets.
                         pending.RemoveAll(task => task.IsCompleted);
                         var count = context?.GroupSize(start, targets.Count, i => targets[i].Text,
-                            i => targets[i].Adjacent) ?? 1;
+                            i => targets[i].Header.Follows(targets[i - 1].Header)) ?? 1;
                         pending.Add(TranslateGroupAsync(start, count));
                         start += count;
                     }
