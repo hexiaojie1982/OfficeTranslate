@@ -134,6 +134,8 @@ namespace OfficeTranslate.Core
             }
             output.Append(restored, position, restored.Length - position);
             var result = output.ToString();
+            if (!ValidProtocol(Plans[owner].Text, result, anchors: fixedSpans))
+                throw new ProtectedContentException("翻译模型改变了原文标记结构。");
             foreach (var span in fixedSpans)
                 if (!ParagraphPlan.Whole(result, span.TargetStart, span.TargetLength))
                     throw new ProtectedContentException("翻译模型将保护标记合并到其他标识符中。");
@@ -195,22 +197,53 @@ namespace OfficeTranslate.Core
         }
 
         private const string MarkerSeparator = @"[\s_\-:：.．＿－\u200B-\u200D\uFEFF]*";
+        // Recognize a protocol stem at a word boundary. A bare stem must
+        // end there too: the "ot seg" inside "hot segment" is ordinary text.
+        private const string WordEdge = @"[A-Za-zＡ-Ｚａ-ｚ0-9０-９]";
         private static readonly Regex Protocol = new Regex(
-            @"⟦OT_KEEP_\d+⟧|[⟦⟧]|[OＯ]" + MarkerSeparator + @"[TＴ]" + MarkerSeparator +
+            @"⟦OT_KEEP_\d+⟧|[⟦⟧]|(?<!" + WordEdge + @")[OＯ]" + MarkerSeparator + @"[TＴ]" + MarkerSeparator +
             @"(?:[KＫ]" + MarkerSeparator + @"[EＥ]" + MarkerSeparator + @"[EＥ]" + MarkerSeparator +
             @"[PＰ]|[SＳ]" + MarkerSeparator + @"[EＥ]" + MarkerSeparator + @"[GＧ])" +
-            @"(?:[_＿:：.\-－]\s*[\p{L}\d]+|\d+)?",
+            @"(?:[_＿:：.\-－]\s*[A-Za-zＡ-Ｚａ-ｚ\d]*|\s*\d+|(?!" + WordEdge + @"))",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-        internal static bool ValidProtocol(string source, string candidate, IEnumerable<string>? issued = null)
+        // Compare the ordered literal stream after removing only issued
+        // tokens. An anchor inside a pair must stay inside that same pair.
+        private static List<Match>? LiteralStructure(string text, HashSet<string> issued, out List<bool> emptyPairs)
         {
-            var allowed = Protocol.Matches(source).Cast<Match>().Select(m => m.Value)
-                .Concat(issued ?? Enumerable.Empty<string>())
-                .GroupBy(value => value).ToDictionary(g => g.Key, g => g.Count());
-            foreach (Match marker in Protocol.Matches(candidate))
+            var literals = new List<Match>();
+            emptyPairs = new List<bool>();
+            var open = new Stack<int>();
+            foreach (Match token in Protocol.Matches(text))
             {
-                if (!allowed.TryGetValue(marker.Value, out var count) || count == 0) return false;
-                allowed[marker.Value]--;
+                if (issued.Remove(token.Value)) continue;
+                if (token.Value == "⟦") open.Push(token.Index);
+                if (token.Value == "⟧")
+                {
+                    if (open.Count == 0) return null;
+                    var start = open.Pop() + 1;
+                    emptyPairs.Add(string.IsNullOrWhiteSpace(text.Substring(start, token.Index - start)));
+                }
+                literals.Add(token);
+            }
+            return open.Count == 0 && issued.Count == 0 ? literals : null;
+        }
+
+        internal static bool ValidProtocol(string source, string candidate, IEnumerable<string>? issued = null,
+            IReadOnlyList<Anchor>? anchors = null)
+        {
+            var pending = new HashSet<string>(issued ?? Enumerable.Empty<string>(), StringComparer.Ordinal);
+            var expected = LiteralStructure(source, new HashSet<string>(), out var sourceEmpty);
+            var actual = LiteralStructure(candidate, pending, out var candidateEmpty);
+            if (expected == null || actual == null || expected.Count != actual.Count ||
+                !sourceEmpty.SequenceEqual(candidateEmpty)) return false;
+            for (var i = 0; i < expected.Count; i++)
+            {
+                if (expected[i].Value != actual[i].Value) return false;
+                if (anchors == null || expected[i].Value != "⟦" && expected[i].Value != "⟧") continue;
+                foreach (var anchor in anchors)
+                    if ((anchor.Start < expected[i].Index) != (anchor.TargetStart < actual[i].Index))
+                        return false;
             }
             return true;
         }
@@ -225,15 +258,19 @@ namespace OfficeTranslate.Core
         internal static string? DetectSourceLanguage(string text)
         {
             int hangul = 0, kana = 0, han = 0, latin = 0, cyrillic = 0, arabic = 0;
-            foreach (var character in text)
+            for (var i = 0; i < text.Length; i += ScalarLength(text, i))
             {
-                if (!char.IsLetter(character) && !IsExtendedLetter(character)) continue;
-                if (IsHangul(character)) hangul++;
-                else if (IsHiragana(character) || IsKatakana(character)) kana++;
-                else if (IsHan(character) || IsBopomofo(character)) han++;
-                else if (IsLatin(character)) latin++;
-                else if (IsCyrillic(character)) cyrillic++;
-                else if (IsArabic(character)) arabic++;
+                switch (ScriptAt(text, i))
+                {
+                    case Script.Hangul: hangul++; break;
+                    case Script.Hiragana:
+                    case Script.Katakana: kana++; break;
+                    case Script.Han:
+                    case Script.Bopomofo: han++; break;
+                    case Script.Latin: latin++; break;
+                    case Script.Cyrillic: cyrillic++; break;
+                    case Script.Arabic: arabic++; break;
+                }
             }
 
             // Kanji and Hanja share Han characters. Attribute them to the
@@ -279,37 +316,12 @@ namespace OfficeTranslate.Core
 
         internal static int ScalarLength(string text, int index) => char.IsSurrogatePair(text, index) ? 2 : 1;
 
-        internal static bool IsMark(string text, int index)
-        {
-            var category = char.GetUnicodeCategory(text, index);
-            return category == System.Globalization.UnicodeCategory.NonSpacingMark ||
-                category == System.Globalization.UnicodeCategory.SpacingCombiningMark ||
-                category == System.Globalization.UnicodeCategory.EnclosingMark;
-        }
-
-        // .NET Framework 4.8 predates these script extensions. Keep the
-        // ranges here so detection, protection and splitting use the same data.
-        internal static bool IsLetter(string text, int index)
-        {
-            if (char.IsLetter(text, index)) return true;
-            return IsExtendedLetter(Scalar(text, index));
-        }
-
         internal static int Scalar(string text, int index) => char.IsSurrogatePair(text, index)
             ? char.ConvertToUtf32(text, index) : text[index];
 
-        private static bool IsExtendedLetter(int scalar)
-        {
-            return scalar >= 0x1C80 && scalar <= 0x1C8A ||
-                scalar >= 0x1E030 && scalar <= 0x1E06D ||
-                scalar >= 0x0870 && scalar <= 0x0887 ||
-                scalar >= 0x08A0 && scalar <= 0x08C9 ||
-                scalar >= 0xA7B0 && scalar <= 0xA7CA ||
-                scalar >= 0x1DF00 && scalar <= 0x1DF1E ||
-                scalar >= 0x20000 && scalar <= 0x2A6DF ||
-                scalar >= 0x2A700 && scalar <= 0x2EBE0 ||
-                scalar >= 0x30000 && scalar <= 0x323AF;
-        }
+        internal static Script ScriptAt(string text, int index) => UnicodeProperties.Of(Scalar(text, index));
+        internal static bool IsMark(string text, int index) => ScriptAt(text, index) == Script.Mark;
+        internal static bool IsLetter(string text, int index) => ScriptAt(text, index) > Script.Mark;
 
         internal static bool HasLetter(string text)
         {
@@ -325,16 +337,8 @@ namespace OfficeTranslate.Core
             return false;
         }
 
-        internal static bool IsSourceLetter(string text, int index, string language)
-        {
-            if (!IsLetter(text, index)) return false;
-            var scalar = Scalar(text, index);
-            if (scalar >= 0x1E030 && scalar <= 0x1E06D) return language == "俄语";
-            if (scalar >= 0x20000) return language == "简体中文" || language == "繁體中文" ||
-                language == "日语" || language == "韩语";
-            if (scalar >= 0x1DF00 && scalar <= 0x1DF1E) return IsSourceLetter('A', language);
-            return IsSourceLetter(text[index], language);
-        }
+        internal static bool IsSourceLetter(string text, int index, string language) =>
+            MatchesLanguage(ScriptAt(text, index), language, false);
 
         internal static bool IsWordConnector(char character)
         {
@@ -348,107 +352,45 @@ namespace OfficeTranslate.Core
             }
         }
 
-        internal static bool IsCombiningMark(char character)
+        internal static int CountLetters(string text)
         {
-            var category = char.GetUnicodeCategory(character);
-            return category == System.Globalization.UnicodeCategory.NonSpacingMark ||
-                category == System.Globalization.UnicodeCategory.SpacingCombiningMark ||
-                category == System.Globalization.UnicodeCategory.EnclosingMark;
+            var count = 0;
+            for (var i = 0; i < text.Length; i += ScalarLength(text, i))
+                if (IsLetter(text, i)) count++;
+            return count;
         }
 
         internal static int CountDistinctiveSourceLetters(string text, string sourceLanguage)
         {
             if (string.IsNullOrEmpty(text)) return 0;
             var count = 0;
-            foreach (var character in text)
-            {
-                switch (sourceLanguage)
-                {
-                    case "简体中文":
-                    case "繁體中文":
-                        if (IsHan(character) || IsBopomofo(character)) count++;
-                        break;
-                    case "韩语":
-                        if (IsHangul(character)) count++;
-                        break;
-                    case "日语":
-                        if (IsHiragana(character) || IsKatakana(character)) count++;
-                        break;
-                    case "俄语":
-                        if (IsCyrillic(character)) count++;
-                        break;
-                    case "阿拉伯语":
-                        if (IsArabic(character)) count++;
-                        break;
-                    case "英语":
-                    case "法语":
-                    case "德语":
-                    case "西班牙语":
-                    case "葡萄牙语":
-                    case "意大利语":
-                        if (IsLatin(character)) count++;
-                        break;
-                }
-            }
+            for (var i = 0; i < text.Length; i += ScalarLength(text, i))
+                if (MatchesLanguage(ScriptAt(text, i), sourceLanguage, true)) count++;
             return count;
         }
 
-        internal static bool IsSourceLetter(char character, string sourceLanguage)
+        private static bool MatchesLanguage(Script script, string language, bool distinctive)
         {
-            if (!char.IsLetter(character) && !IsExtendedLetter(character)) return false;
-            switch (sourceLanguage)
+            switch (language)
             {
                 case "简体中文":
                 case "繁體中文":
-                    return IsHan(character) || IsBopomofo(character);
+                    return script == Script.Han || script == Script.Bopomofo;
                 case "日语":
-                    return IsHan(character) || IsHiragana(character) || IsKatakana(character);
+                    return script == Script.Hiragana || script == Script.Katakana || !distinctive && script == Script.Han;
                 case "韩语":
-                    // Hanja can be part of Korean prose, so keep it available to
-                    // the translator together with Hangul.
-                    return IsHangul(character) || IsHan(character);
-                case "俄语":
-                    return IsCyrillic(character);
-                case "阿拉伯语":
-                    return IsArabic(character);
+                    return script == Script.Hangul || !distinctive && script == Script.Han;
+                case "俄语": return script == Script.Cyrillic;
+                case "阿拉伯语": return script == Script.Arabic;
                 case "英语":
                 case "法语":
                 case "德语":
                 case "西班牙语":
                 case "葡萄牙语":
-                case "意大利语":
-                    return IsLatin(character);
-                default:
-                    return true;
+                case "意大利语": return script == Script.Latin;
+                default: return !distinctive && script > Script.Mark;
             }
         }
 
-        internal static bool IsLatin(char c) =>
-            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '\u00C0' && c <= '\u024F') || (c >= '\u1E00' && c <= '\u1EFF') ||
-            (c >= '\uA7B0' && c <= '\uA7CA') || (c >= '\uFF21' && c <= '\uFF5A');
-
-        internal static bool IsHan(char c) =>
-            (c >= '\u3400' && c <= '\u4DBF') || (c >= '\u4E00' && c <= '\u9FFF') ||
-            (c >= '\uF900' && c <= '\uFAFF');
-
-        private static bool IsBopomofo(char c) => c >= '\u3100' && c <= '\u312F';
-        internal static bool IsHiragana(char c) => c >= '\u3040' && c <= '\u309F';
-        internal static bool IsKatakana(char c) =>
-            (c >= '\u30A0' && c <= '\u30FF') || (c >= '\u31F0' && c <= '\u31FF') ||
-            (c >= '\uFF66' && c <= '\uFF9D');
-
-        internal static bool IsHangul(char c) =>
-            (c >= '\u1100' && c <= '\u11FF') || (c >= '\u3130' && c <= '\u318F') ||
-            (c >= '\uA960' && c <= '\uA97F') || (c >= '\uAC00' && c <= '\uD7AF') ||
-            (c >= '\uD7B0' && c <= '\uD7FF');
-
-        internal static bool IsCyrillic(char c) =>
-            (c >= '\u1C80' && c <= '\u1C8A') || (c >= '\u0400' && c <= '\u052F') || (c >= '\u2DE0' && c <= '\u2DFF') ||
-            (c >= '\uA640' && c <= '\uA69F');
-
-        internal static bool IsArabic(char c) =>
-            (c >= '\u0870' && c <= '\u0887') || (c >= '\u0600' && c <= '\u06FF') || (c >= '\u0750' && c <= '\u077F') ||
-            (c >= '\u08A0' && c <= '\u08FF') || (c >= '\uFB50' && c <= '\uFDFF') ||
-            (c >= '\uFE70' && c <= '\uFEFF');
     }
 }

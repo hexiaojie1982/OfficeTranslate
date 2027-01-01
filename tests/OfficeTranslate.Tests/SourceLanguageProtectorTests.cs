@@ -254,6 +254,13 @@ namespace OfficeTranslate.Tests
         [DataRow("Set -12\u00A0V.", 4, "-12\u00A0V", "设为-12\u00A0V。", 2)]
         [DataRow("Set 12%.", 4, "12%", "设为12%。", 2)]
         [DataRow("Check 3 motors.", 6, "3", "检查3台电机。", 2)]
+        [DataRow("Set －\u00A0．５ V.", 4, "－\u00A0．５ V", "请设为－\u00A0．５ V。", 3)]
+        [DataRow("Set 12 V·s.", 4, "12 V·s", "设为12 V·s。", 2)]
+        [DataRow("Set 12 V／s.", 4, "12 V／s", "设为12 V／s。", 2)]
+        [DataRow("Set 12 V/\u00A0s.", 4, "12 V/\u00A0s", "设为12 V/\u00A0s。", 2)]
+        [DataRow("Set 12 V·s.", 4, "12 V·s", "设为12 V·s后检查。", 2)]
+        [DataRow("Set ＋\u00A0．５ V／s.", 4, "＋\u00A0．５ V／s", "请设为＋\u00A0．５ V／s后检查。", 3)]
+        [DataRow("Set 12 V\u00A0·\u00A0s.", 4, "12 V\u00A0·\u00A0s", "设为12 V\u00A0·\u00A0s。", 2)]
         public void AuditQuantityIntervals(string source, int start, string value, string candidate, int target)
         {
             var plan = new ParagraphPlan(source, "英语", new TextGlossary(""));
@@ -262,6 +269,21 @@ namespace OfficeTranslate.Tests
             var anchor = Allocation.Match(plan, candidate, 0)!.Anchors.Single();
             Assert.AreEqual((start, value.Length, target, value.Length),
                 (anchor.Start, anchor.Length, anchor.TargetStart, anchor.TargetLength));
+        }
+
+        [TestMethod]
+        public void AuditScalarPropertiesAndTextElements()
+        {
+            const string source = "Ж\U0001E08Fб\u0889\u0897灯";
+            CollectionAssert.AreEqual(new[] { 0, 3, 4, 6 }, UnicodeProperties.TextElements(source));
+            Assert.AreEqual(Script.Cyrillic, SourceLanguageProtector.ScriptAt(source, 0));
+            Assert.AreEqual(Script.Mark, SourceLanguageProtector.ScriptAt(source, 1));
+            Assert.AreEqual(Script.Arabic, SourceLanguageProtector.ScriptAt(source, 4));
+            Assert.AreEqual(Script.Mark, SourceLanguageProtector.ScriptAt(source, 5));
+            Assert.AreEqual(4, SourceLanguageProtector.CountLetters(source));
+            var plan = new ParagraphPlan("Inspect " + source + " today.", "英语", new TextGlossary(""));
+            CollectionAssert.AreEqual(new[] { (8, 4), (12, 2), (14, 1) },
+                plan.Required.Select(s => (s.Start, s.Value.Length)).ToArray());
         }
 
         [TestMethod]

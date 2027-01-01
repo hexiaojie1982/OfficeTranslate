@@ -28,7 +28,8 @@ namespace OfficeTranslate.Core
     internal sealed class ParagraphState
     {
         internal ParagraphState(int number, string separator, string source, string text, ParagraphKind kind,
-            Anchor[]? anchors = null, int echoes = 0, bool fallback = false)
+            Anchor[]? anchors = null, int echoes = 0, bool fallback = false,
+            string leading = "", string trailing = "", bool wrapped = false)
         {
             Number = number;
             Separator = separator;
@@ -38,6 +39,9 @@ namespace OfficeTranslate.Core
             Anchors = Array.AsReadOnly(anchors ?? Array.Empty<Anchor>());
             Echoes = echoes;
             Fallback = fallback;
+            Leading = leading;
+            Trailing = trailing;
+            Wrapped = wrapped;
         }
         internal int Number { get; }
         internal string Separator { get; }
@@ -47,6 +51,15 @@ namespace OfficeTranslate.Core
         internal IReadOnlyList<Anchor> Anchors { get; }
         internal int Echoes { get; }
         internal bool Fallback { get; }
+        // Only budget fragments carry edge evidence. The merged state
+        // contains the final projection and no transient wrapper data.
+        internal string Leading { get; }
+        internal string Trailing { get; }
+        internal bool Wrapped { get; }
+
+        internal ParagraphState WithEdges(string leading, string trailing, bool wrapped) =>
+            new ParagraphState(Number, Separator, Source, Text, Kind, Anchors.ToArray(), Echoes, Fallback,
+                leading, trailing, wrapped);
         internal bool Writable => Kind == ParagraphKind.Clean || Kind == ParagraphKind.Warning;
         internal bool Review => Kind == ParagraphKind.Failed || Kind == ParagraphKind.Warning;
 

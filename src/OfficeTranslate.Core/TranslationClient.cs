@@ -680,18 +680,47 @@ namespace OfficeTranslate.Core
             @"[“「『""‘]\s*(?:" + RoleStatement + @")\s*[.。!！]?\s*[”」』""’]",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+        private static readonly Regex SecondPerson = new Regex(
+            @"^(?:you\b|你(?![们們])|您|あなたは|당신은)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex Negation = new Regex(
+            @"\b(?:never|not|no|neither|without|cannot)\b|n['’]t\b|[不没沒未无無非]|从未|從未|否认|否認",
+            StatusOptions);
+        private static readonly Regex Condition = new Regex(
+            @"\b(?:if|unless|provided|assuming|when|whether)\b|如果|假[如使]|若|倘|除非|只要|当.+时|當.+時|是否",
+            StatusOptions);
+        private static readonly Regex Reporting = new Regex(
+            @"\b(?:say|says|said|read|reads|wrote|written|states?|mentions?|quotes?|asks?|shows?)\b|说|說|写|寫|提到|指出|表示|显示|顯示|引用|记载|記載|原话|原話|称|稱",
+            StatusOptions);
+        private static readonly Regex IndependentClause = new Regex(
+            @"(?:^|[,，;；.。:：!?！？])\s*(?:then|and|but|so|please|now|also|接着|接著|然后|然後|并且|並且|请|請)?\s*(?<body>[^,，;；.。:：!?！？]+)",
+            StatusOptions);
+
         private static bool SupportsRole(string source, string candidate)
         {
-            if (TranslatorRole.IsMatch(source)) return TranslatorRole.IsMatch(candidate);
+            if (TranslatorRole.IsMatch(source))
+                return TranslatorRole.IsMatch(candidate) && SecondPerson.IsMatch(source.TrimStart());
             var original = QuotedRole.Match(source);
             var translated = QuotedRole.Match(candidate);
-            if (!original.Success || !translated.Success) return false;
-            // Quoting a role in a sentence also requires the surrounding
-            // statement to survive. A bare quoted role cannot replace it.
-            return HasContext(source, original) == HasContext(candidate, translated);
+            if (!original.Success || !translated.Success ||
+                !SecondPerson.IsMatch(original.Value.Substring(1).TrimStart())) return false;
 
-            bool HasContext(string text, Match quote) =>
-                text.Remove(quote.Index, quote.Length).Any(char.IsLetter);
+            var before = source.Substring(0, original.Index);
+            var after = source.Substring(original.Index + original.Length);
+            var left = candidate.Substring(0, translated.Index);
+            var right = candidate.Substring(translated.Index + translated.Length);
+            if (Negation.IsMatch(before) != Negation.IsMatch(left) ||
+                Negation.IsMatch(after) != Negation.IsMatch(right) ||
+                Condition.IsMatch(before + " " + after) != Condition.IsMatch(left + " " + right))
+                return false;
+            if (Reporting.IsMatch(before) && !Reporting.IsMatch(left)) return false;
+            if (before.Any(char.IsLetter) != left.Any(char.IsLetter)) return false;
+            // An attribution cannot serve as the main clause of a condition
+            // or as the independent instruction following a quotation.
+            return Clauses(after) <= Clauses(right);
+
+            int Clauses(string tail) => IndependentClause.Matches(tail).Cast<Match>()
+                .Count(m => m.Groups["body"].Value.Any(char.IsLetter) && !Reporting.IsMatch(m.Value) &&
+                    !Regex.IsMatch(m.Groups["body"].Value.Trim(), @"^(?:提示|原话|原話|引文|原文|说明|說明|内容|內容)$"));
         }
 
         private static readonly Regex SourcePreamble = new Regex(
@@ -719,21 +748,23 @@ namespace OfficeTranslate.Core
             var native = plan.NativeHead;
             var keep = Math.Min(labels.Count, native.Count);
             var prefix = string.Concat(native.Take(native.Count - keep)) + string.Concat(labels.Skip(labels.Count - keep));
-            if (native.Count > 0)
-                prefix = plan.Text.Substring(0, plan.Text.Length - plan.Text.TrimStart().Length) + prefix.TrimStart();
+            if (native.Count > 0) prefix = prefix.TrimStart();
             start = prefix.Length;
             removed = bodyStart;
             return prefix + candidate.Substring(bodyStart).TrimEnd();
         }
 
         private const string StatusModifier =
-            @"(?:已(?:经|經)?|刚|剛|(?:尚|还|還|仍|暂|暫)?未|没有|沒有|未能|无法|無法|不能|不)";
+            @"(?:已(?:经|經)?|刚(?:刚)?|剛(?:剛)?|(?:尚|还|還|仍|暂|暫|一直|依然|至今)?(?:未(?:能)?|没(?:有)?|沒(?:有)?)|" +
+            @"无法|無法|不能|不|正在|正|已然|顺利|順利|成功地?|完全|充分|全部|彻底|徹底|部分|基本(?:上)?|" +
+            @"即将|即將|快要|尚在|仍在|终于|終於|最终|最終|圆满|圓滿|正式|正常|正确|正確|及时|及時)";
         private const string StatusOutcome = @"(?:失败|失敗|完成|成功|结束|結束|完毕|完畢)";
         private const string StatusPhrase =
-            @"(?:" + StatusModifier + @"?翻[译譯]" + StatusModifier + @"?" + StatusOutcome + @"了?|" +
-            StatusModifier + @"翻[译譯]|翻[译譯]中|" +
+            @"(?:" + StatusModifier + @"*翻[译譯](?:工作|任务|任務|过程|過程|处理|處理)?" + StatusModifier + @"*" + StatusOutcome + @"(?:了|啦|过|過)?|" +
+            StatusModifier + @"+翻[译譯]|翻[译譯](?:中|进行中|進行中)|" +
             @"(?:(?:暂|暫|尚|仍)?[无無]|没有|沒有|未有)(?:[译譯]文|翻[译譯](?:结果|結果)?)|" +
-            StatusModifier + @"?完成翻[译譯]|好的|收到|ok|okay|done|yes|sorry|untranslated|" +
+            @"(?:[译譯]文|翻[译譯](?:结果|結果))" + StatusModifier + @"*(?:生成|产出|產出|提供|输出|輸出|完成|就绪|就緒)了?|" +
+            StatusModifier + @"*完成(?:了)?翻[译譯]|好的|收到|ok|okay|done|yes|sorry|untranslated|" +
             @"(?:not(?:yet)?(?:been)?|never|already|successfully|partially)?translated(?:yet|successfully)?|" +
             @"(?:failed|unable|couldnot|cannot|cant|didnot|didnt)(?:to)?translate|" +
             @"translation(?:has(?:been)?|is|was)?(?:failed|failure|complete|completed|done|successful|pending|inprogress|not(?:yet)?completed?)|" +
@@ -789,8 +820,8 @@ namespace OfficeTranslate.Core
 
         private static string TopLevel(string text)
         {
-            const string opening = "（(“「『【[‘《";
-            const string closing = "）)”」』】]’》";
+            const string opening = "（(“「『【[‘《〔［〖〘〚〈";
+            const string closing = "）)”」』】]’》〕］〗〙〛〉";
             var stack = new Stack<char>();
             var visible = new StringBuilder();
             for (var i = 0; i < text.Length; i++)
@@ -798,21 +829,11 @@ namespace OfficeTranslate.Core
                 var ch = text[i];
                 if (stack.Count == 0)
                 {
-                    var number = ParenthesizedNumber.Match(text, i);
-                    if (number.Success)
+                    var label = HeadLabel.Match(text, i);
+                    if (label.Success)
                     {
-                        visible.Append(number.Value);
-                        i += number.Length - 1;
-                        continue;
-                    }
-                    // Unicode enclosed numbers have a numeric value but
-                    // are neither decimal digits nor ordinary number words.
-                    if (char.GetUnicodeCategory(ch) == System.Globalization.UnicodeCategory.OtherNumber &&
-                        char.GetNumericValue(ch) >= 0 && (ch >= '①' && ch <= '⒛' ||
-                        ch >= '⓪' && ch <= '⓿' || ch >= '❶' && ch <= '➓' ||
-                        ch >= '㉑' && ch <= '㉟' || ch >= '㊱' && ch <= '㊿'))
-                    {
-                        visible.Append('①');
+                        visible.Append(label.Value);
+                        i += label.Length - 1;
                         continue;
                     }
                 }
@@ -831,25 +852,40 @@ namespace OfficeTranslate.Core
             new Regex(@"、")
         };
 
-        private const string NumberInBrackets =
-            @"(?:\(\s*" + NumberLabel + @"\s*\)|（\s*" + NumberLabel + @"\s*）|【\s*" +
-            NumberLabel + @"\s*】|\[\s*" + NumberLabel + @"\s*\]|［\s*" + NumberLabel + @"\s*］)";
-        private const string NumberLabel = @"(?:[一二三四五六七八九十百]+|\d+|[A-Za-zＡ-Ｚａ-ｚ]|[Ⅰ-Ⅻ])";
-        private static readonly Regex ParenthesizedNumber = new Regex(@"\G" + NumberInBrackets);
-        private static readonly Regex ChoiceNumbers = new Regex(
-            @"①|" + NumberInBrackets + @"|(?:^|\s)[0-9Ａ-Ｚa-zA-Z]+[.、)）]\s*(?=\S)");
+        private const string LabelValue = @"(?:\d+|[Ⅰ-Ⅻ]|[A-Za-zＡ-Ｚａ-ｚ]|[一二三四五六七八九十百]+|[\u3400-\u9fff])";
+        private const string Enclosed = @"[①-⒛⓪-⓿❶-➓㉑-㉟㊱-㊿Ⓐ-Ⓩⓐ-ⓩ]";
+        private static readonly string BracketLabels = string.Join("|",
+            "（(【[［〔〖〘〚".Select((ch, i) => Regex.Escape(ch.ToString()) + @"\s*" + LabelValue +
+                @"\s*" + Regex.Escape("）)】]］〕〗〙〛"[i].ToString())));
+        private static readonly Regex HeadLabel = new Regex(@"\G(?:" + Enclosed + "|" + BracketLabels + ")");
+        private static readonly Regex ChoiceNumbers = new Regex(Enclosed + "|" + BracketLabels +
+            @"|(?:^|\s)[0-9Ａ-Ｚa-zA-Z]+[.、)）]\s*(?=\S)");
 
         private static int NumberedItems(string text)
         {
             var markers = ChoiceNumbers.Matches(text);
-            var count = 0;
+            var families = new Dictionary<string, int>();
             for (var i = 0; i < markers.Count; i++)
             {
-                var start = markers[i].Index + markers[i].Length;
+                var marker = markers[i];
+                var start = marker.Index + marker.Length;
                 var end = i + 1 < markers.Count ? markers[i + 1].Index : text.Length;
-                if (text.Substring(start, end - start).Any(char.IsLetterOrDigit)) count++;
+                if (!text.Substring(start, end - start).Any(char.IsLetterOrDigit)) continue;
+                var value = marker.Value.Trim();
+                var first = value[0];
+                string family;
+                if (value.Length == 1) family = first >= 'Ⓐ' && first <= 'ⓩ' ? "letter" : "number";
+                else if (char.IsLetterOrDigit(first)) family = "ordinal";
+                else
+                {
+                    var label = value.Substring(1, value.Length - 2).Trim();
+                    var script = SourceLanguageProtector.ScriptAt(label, 0);
+                    family = first + ":" + (char.IsDigit(label[0]) ? "digit" : script.ToString());
+                }
+                families.TryGetValue(family, out var count);
+                families[family] = count + 1;
             }
-            return count;
+            return families.Count == 0 ? 0 : families.Values.Max();
         }
 
         private static bool Choices(ParagraphPlan plan, string before, string after)
@@ -898,20 +934,29 @@ namespace OfficeTranslate.Core
             var candidate = Unwrap(plan, restored.Trim(), out var start, out var removed);
             var bound = fixedSpans?.Select(a => a.Shift(0, start - leading - removed)).ToArray();
             if (plan.StartsParagraph && plan.EndsParagraph)
-                candidate = PadParagraph(plan, candidate, ref start, ref bound);
-            else
             {
-                // Keep the model's internal edges until both sides of the
-                // seam are known. Wrapper padding was consumed by Unwrap.
-                if (removed == 0 && leading > 0)
-                {
-                    candidate = restored.Substring(0, leading) + candidate;
-                    start += leading;
-                    bound = bound?.Select(a => a.Shift(0, leading)).ToArray();
-                }
-                candidate += restored.Substring(restored.TrimEnd().Length);
+                candidate = PadParagraph(plan, candidate, ref start, ref bound);
+                return Adjudicate(plan, candidate, start, settings, new[] { prompt }, header, bound, true);
             }
-            return Adjudicate(plan, candidate, start, settings, new[] { prompt }, header, bound, true);
+            var verdict = Adjudicate(plan, candidate, start, settings, new[] { prompt }, header, bound, true);
+            if (!verdict.Accepted) return verdict;
+            // Keep the original edges out of the body and its anchor space.
+            // A wrapper's separator is not itself part of either target word.
+            var left = plan.StartsParagraph ? "" : restored.Substring(0, leading);
+            var right = plan.EndsParagraph ? "" : restored.Substring(restored.TrimEnd().Length);
+            return new Verdict(verdict.State.WithEdges(left, right, removed > 0 && start == 0));
+        }
+
+        private static string Seam(ParagraphState left, ParagraphState right)
+        {
+            var a = left.Text.TrimEnd();
+            var b = right.Text.TrimStart();
+            if (a.Length == 0 || b.Length == 0 || !ProtectedTranslationText.NeedsBoundarySpace(a[a.Length - 1], b[0]))
+                return "";
+            if (left.Trailing.Length > 0) return left.Trailing;
+            if (right.Leading.Length > 0) return right.Leading;
+            return right.Wrapped && (left.Source.Length != left.Source.TrimEnd().Length ||
+                right.Source.Length != right.Source.TrimStart().Length) ? " " : "";
         }
 
         private static string PadParagraph(ParagraphPlan plan, string text, ref int start, ref Anchor[]? anchors)
@@ -931,20 +976,31 @@ namespace OfficeTranslate.Core
                 return plan.State(ParagraphKind.Failed, plan.Text, echoes: pieces.Sum(p => p.State.Echoes));
             var anchors = new List<Anchor>();
             var text = new StringBuilder();
+            var native = new List<(TextSpan Source, int Target)>();
+            ParagraphState? previous = null;
             foreach (var (fragment, piece) in pieces)
             {
-                var skip = 0;
-                if (text.Length > 0 && char.IsWhiteSpace(text[text.Length - 1]))
-                    skip = piece.Text.Length - piece.Text.TrimStart().Length;
-                // The fragment still refers to its native labels by their
-                // original paragraph offsets. Check the seam before joining.
-                var bodyLayers = fragment.NativeHead.Count - fragment.LabelsAtStart.Count;
-                if (bodyLayers > 0 && ParagraphPlan.Labels(piece.Text, skip, out _).Count != bodyLayers)
-                    return plan.State(ParagraphKind.Failed, plan.Text);
-                anchors.AddRange(piece.Anchors.Select(a => a.Shift(fragment.Offset, text.Length - skip)));
-                text.Append(piece.Text, skip, piece.Text.Length - skip);
+                if (previous != null) text.Append(Seam(previous, piece));
+                var head = fragment.NativeBodyHead.ToArray();
+                if (head.Length > 0)
+                {
+                    var layers = ParagraphPlan.Labels(piece.Text, 0, out _);
+                    if (layers.Count != head.Length) return plan.State(ParagraphKind.Failed, plan.Text);
+                    var target = text.Length;
+                    for (var i = 0; i < head.Length; i++)
+                    {
+                        native.Add((head[i], target));
+                        target += layers[i].Length;
+                    }
+                }
+                anchors.AddRange(piece.Anchors.Select(a => a.Shift(fragment.Offset, text.Length)));
+                text.Append(piece.Text);
+                previous = piece;
             }
             var merged = text.ToString();
+            foreach (var (sourceLabel, position) in native)
+                if (!plan.BodyLabels.Contains(sourceLabel) || !ParagraphPlan.Labels(merged, position, out _).Any())
+                    return plan.State(ParagraphKind.Failed, plan.Text);
             var labels = ParagraphPlan.Labels(merged, 0, out var start);
             if (labels.Count != plan.LabelsAtStart.Count) return plan.State(ParagraphKind.Failed, plan.Text);
             Anchor[]? bound = anchors.ToArray();
@@ -966,6 +1022,8 @@ namespace OfficeTranslate.Core
                 return Reject(plan, Rejection.Header);
             var allocation = Allocation.Match(plan, candidate, start, correct, bound);
             if (allocation == null) return Reject(plan, Rejection.Quota);
+            if (!ProtectedTranslationText.ValidProtocol(source, allocation.Text, anchors: allocation.Anchors))
+                return Reject(plan, Rejection.Structure);
             var before = Allocation.Prose(source, plan.LabelsAtStart.Sum(s => s.Length), plan.Required);
             var after = allocation.Body;
             if (Choices(plan, before, after)) return Reject(plan, Rejection.Choices);
@@ -973,14 +1031,15 @@ namespace OfficeTranslate.Core
             var output = allocation.Text.Trim();
             var suffix = output.StartsWith(term, StringComparison.Ordinal) ? output.Substring(term.Length) : "";
             var note = Compact(suffix);
-            if (StatusOnly.IsMatch(note)) return Reject(plan, Rejection.Copy);
+            var progress = WithoutStatus(after);
+            var translatedBody = Compact(progress);
+            if (StatusOnly.IsMatch(note) || note.Length > 0 && Compact(WithoutStatus(suffix)).Length == 0)
+                return Reject(plan, Rejection.Copy);
             var gloss = plan.Short && note.Length > 0 &&
                 Regex.IsMatch(suffix, @"^\s*(?:（[^（）\r\n]+）|\([^()\r\n]+\))$");
             var normal = output == term && plan.Required.Any(s => s.Kind == SpanKind.Technical) &&
                 !before.Any(char.IsLetter);
             var sourceBody = Compact(before);
-            var progress = WithoutStatus(after);
-            var translatedBody = Compact(progress);
             if ((gloss || normal) && !StatusOnly.IsMatch(translatedBody) && !plan.Terms.Any())
                 return new Verdict(plan.State(ParagraphKind.ModelSame, source));
             if (sourceBody.Length > 0 ? IsCopy(sourceBody, translatedBody) ||
@@ -1033,7 +1092,7 @@ namespace OfficeTranslate.Core
 
         private static bool HasRequiredTargetLanguageOutput(string source, string translated, TranslationSettings settings)
         {
-            var sourceLetterCount = source.Count(char.IsLetter);
+            var sourceLetterCount = SourceLanguageProtector.CountLetters(source);
             if (sourceLetterCount == 0) return true;
 
             var sourceTargetLetters = SourceLanguageProtector.CountDistinctiveSourceLetters(source, settings.TargetLanguage);

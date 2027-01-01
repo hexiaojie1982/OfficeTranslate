@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -85,8 +84,8 @@ namespace OfficeTranslate.Core
         private void MapParagraph(string source, string target, int sourceStart, int targetStart,
             IReadOnlyList<Anchor> anchors, List<(int Start, int Length, int Run)> ranges)
         {
-            var from = StringInfo.ParseCombiningCharacters(source);
-            var to = StringInfo.ParseCombiningCharacters(target);
+            var from = UnicodeProperties.TextElements(source);
+            var to = UnicodeProperties.TextElements(target);
             var styles = new int[from.Length];
             var run = _runs.FindIndex(r => r.End > sourceStart);
             for (var i = 0; i < from.Length; i++)

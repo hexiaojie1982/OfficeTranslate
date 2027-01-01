@@ -85,58 +85,100 @@ namespace OfficeTranslate.Core
             return output.OrderBy(s => s.Start).ToArray();
         }
 
+        private sealed class ListPath
+        {
+            internal ListPath(int[] remaining, int count, int length, ListPath? previous = null, TextSpan? item = null)
+            {
+                Remaining = remaining;
+                Count = count;
+                Length = length;
+                Previous = previous;
+                Item = item;
+            }
+
+            internal int[] Remaining { get; }
+            internal int Count { get; }
+            internal int Length { get; }
+            internal ListPath? Previous { get; }
+            internal TextSpan? Item { get; }
+            internal int Ways { get; set; } = 1;
+        }
+
         private static TextSpan[]? SplitList(string text, int start, Dictionary<string, int> quotas,
             int separators, bool complete)
         {
             var end = text.TrimEnd().Length;
             while (start < end && char.IsWhiteSpace(text[start])) start++;
-            var names = quotas.Keys.ToLookup(name => name[0]);
-            var path = new List<TextSpan>();
-            var choices = new Stack<IEnumerator<string>>();
-            TextSpan[]? solution = null;
-            var remaining = separators + 1;
-            var budget = 65536;
-            // Iterative search bounds both stack depth and total work. A
-            // choice consumes its quota immediately, before counting paths.
             if (start == end) return null;
-            choices.Push(names[text[start]].GetEnumerator());
-            var position = start;
-            while (choices.Count > 0)
+            var names = quotas.Keys.Where(name => quotas[name] > 0).ToArray();
+            var byFirst = Enumerable.Range(0, names.Length).ToLookup(i => names[i][0]);
+            var counts = names.Select(name => quotas[name]).ToArray();
+            var requiredLength = names.Select((name, i) => name.Length * counts[i]).Sum();
+            var slots = separators + 1;
+            if (complete && counts.Sum() != slots) return null;
+
+            // A slash which no available spelling can cover is a mandatory
+            // separator. Count those in each suffix before exploring paths.
+            var covered = new bool[end];
+            for (var pos = start; pos < end; pos++)
+                foreach (var i in byFirst[text[pos]])
+                {
+                    var name = names[i];
+                    if (pos + name.Length > end || string.CompareOrdinal(text, pos, name, 0, name.Length) != 0)
+                        continue;
+                    for (var j = 0; j < name.Length; j++)
+                        if (name[j] == '/') covered[pos + j] = true;
+                }
+            var forced = new int[end + 1];
+            for (var pos = end - 1; pos >= start; pos--)
+                forced[pos] = forced[pos + 1] + (text[pos] == '/' && !covered[pos] ? 1 : 0);
+
+            // Process positions in increasing order. All paths to a state
+            // have arrived before it is expanded. Keep only one predecessor
+            // and saturate the number of parses at two.
+            var states = new Dictionary<string, ListPath>[end];
+            states[start] = new Dictionary<string, ListPath> { [""] = new ListPath(counts, slots, requiredLength) };
+            ListPath? solution = null;
+            for (var pos = start; pos < end; pos++)
             {
-                if (--budget == 0) return null;
-                var options = choices.Peek();
-                if (!options.MoveNext())
+                if (states[pos] == null) continue;
+                foreach (var path in states[pos].Values)
                 {
-                    choices.Pop();
-                    if (path.Count == 0) break;
-                    var last = path[path.Count - 1];
-                    quotas[last.Value]++;
-                    position = last.Start;
-                    path.RemoveAt(path.Count - 1);
-                    continue;
+                    if (forced[pos] >= path.Count || complete && end - pos < path.Length + path.Count - 1) continue;
+                    foreach (var i in byFirst[text[pos]])
+                    {
+                        var name = names[i];
+                        var next = pos + name.Length;
+                        if (path.Remaining[i] == 0 || next > end ||
+                            string.CompareOrdinal(text, pos, name, 0, name.Length) != 0) continue;
+                        while (next < end && char.IsWhiteSpace(text[next])) next++;
+                        var item = new TextSpan(pos, name, SpanKind.Term);
+                        if (next == end)
+                        {
+                            if (path.Previous == null || complete && path.Count != 1) continue;
+                            if (solution != null || path.Ways > 1) return null;
+                            solution = new ListPath(path.Remaining, 0, 0, path, item);
+                            continue;
+                        }
+                        if (path.Count <= 1 || text[next++] != '/') continue;
+                        while (next < end && char.IsWhiteSpace(text[next])) next++;
+                        if (next == end) continue;
+                        var remaining = (int[])path.Remaining.Clone();
+                        remaining[i]--;
+                        var key = string.Join(",", remaining);
+                        var bucket = states[next] ?? (states[next] = new Dictionary<string, ListPath>());
+                        if (bucket.TryGetValue(key, out var existing)) existing.Ways = 2;
+                        else bucket.Add(key, new ListPath(remaining, path.Count - 1, path.Length - name.Length,
+                            path, item) { Ways = path.Ways });
+                    }
                 }
-                var name = options.Current;
-                var next = position + name.Length;
-                if (quotas[name] <= 0 || next > end ||
-                    string.CompareOrdinal(text, position, name, 0, name.Length) != 0) continue;
-                while (next < end && char.IsWhiteSpace(text[next])) next++;
-                var item = new TextSpan(position, name, SpanKind.Term);
-                if (next == end)
-                {
-                    if (complete && path.Count + 1 != remaining || path.Count == 0) continue;
-                    if (solution != null) return null;
-                    solution = path.Concat(new[] { item }).ToArray();
-                    continue;
-                }
-                if (path.Count + 1 >= remaining || text[next++] != '/') continue;
-                while (next < end && char.IsWhiteSpace(text[next])) next++;
-                if (next == end || complete && end - next < 2 * (remaining - path.Count - 1) - 1) continue;
-                path.Add(item);
-                quotas[name]--;
-                position = next;
-                choices.Push(names[text[position]].GetEnumerator());
+                states[pos] = null!;
             }
-            return solution;
+            if (solution == null) return null;
+            var result = new List<TextSpan>();
+            for (var path = solution; path.Item != null; path = path.Previous!) result.Add(path.Item);
+            result.Reverse();
+            return result.ToArray();
         }
 
         internal static Allocation? Match(ParagraphPlan plan, string text, int start, bool correct = true, IReadOnlyList<Anchor>? fixedSpans = null)

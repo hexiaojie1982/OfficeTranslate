@@ -295,6 +295,24 @@ namespace OfficeTranslate.Tests
         [DataRow("예상", "预计“【A】预计【B】预期”", null, "预计“【A】预计【B】预期”")]
         [DataRow("㉑갑㉒을", "【A】预计【B】预期", null, "【A】预计【B】预期")]
         [DataRow("갑은", "【A】预计【B】预期是", null, "【A】预计【B】预期是")]
+        [DataRow("예상", "Ⓐ预计Ⓑ预期", null, null)]
+        [DataRow("예상", "Ⓐ预计Ⓑ预期", "预计", "预计")]
+        [DataRow("예상", "〔甲〕预计〔乙〕预期", null, null)]
+        [DataRow("예상", "〔甲〕预计〔乙〕预期", "预计", "预计")]
+        [DataRow("예상", "【甲】预计【乙】预期", null, null)]
+        [DataRow("예상", "【甲】预计【乙】预期", "预计", "预计")]
+        [DataRow("예상", "❶预计❷预期", null, null)]
+        [DataRow("예상", "❶预计❷预期", "预计", "预计")]
+        [DataRow("예상", "［甲］预计［乙］预期", null, null)]
+        [DataRow("예상", "［甲］预计［乙］预期", "预计", "预计")]
+        [DataRow("예상", "ⓐ预计ⓑ预期", null, null)]
+        [DataRow("예상", "ⓐ预计ⓑ预期", "预计", "预计")]
+        [DataRow("예상", "预计（大致估计）", null, "预计（大致估计）")]
+        [DataRow("예상", "预计“Ⓐ预计Ⓑ预期”", null, "预计“Ⓐ预计Ⓑ预期”")]
+        [DataRow("갑은", "【甲】预计【乙】预期是", null, "【甲】预计【乙】预期是")]
+        [DataRow("예상", "【 甲 】预计【乙】预期", null, null)]
+        [DataRow("예상", "（十一）预计（十二）预期", null, null)]
+        [DataRow("예상", "预计〔参考〕", null, "预计〔参考〕")]
         public async Task AuditPowerPoint(string source, string first, string? retry, string? replacement)
         {
             using var pump = OfficeUiDispatcherTests.StartPumpingSta();
@@ -304,7 +322,8 @@ namespace OfficeTranslate.Tests
             if (source.StartsWith("갑"))
             {
                 settings.SourceLanguage = "韩语";
-                settings.Glossary = "갑=【A】预计【B】预期\n을=预期";
+                settings.Glossary = first.StartsWith("【甲】", StringComparison.Ordinal)
+                    ? "갑=【甲】预计【乙】预期\n을=预期" : "갑=【A】预计【B】预期\n을=预期";
             }
             if (source == "예상" || source.StartsWith("㉑")) settings.SourceLanguage = "韩语";
             if (source.StartsWith("Start")) settings.SourceLanguage = "英语";
