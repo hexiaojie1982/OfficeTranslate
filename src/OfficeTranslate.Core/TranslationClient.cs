@@ -689,6 +689,17 @@ namespace OfficeTranslate.Core
         private static readonly Regex Negation = new Regex(
             @"\b(?:never|not|no|neither|without|cannot)\b|n['’]t\b|[不没沒未无無非]|从未|從未|否认|否認|勿|禁止|严禁|嚴禁|切忌|莫|别|別|拒绝|拒絕|\b(?:deny|denied|denies|refused|forbid|forbidden)\b",
             StatusOptions);
+        private static readonly Regex OrdinaryNegation = new Regex(
+            @"\b(?:none|nothing|nobody|nowhere|nor|not|never|no|neither|without|cannot|deny|denied|denies|refused|forbid|forbidden)\b|n['’]t\b|" +
+            @"不(?:要|得|可|能|准|許|许|应|應|必|用|须|須|会|會|是|在|再|复|復|需|允许|允許|合|通|支持|存在|工作|运行|運行|" +
+            @"启动|啟動|开|開|关|關|接|使|同意|接受|包括|含|成功|正确|正確|停止|触|觸|碰|按|放|动|動|激活|执行|執行|安全|正常|就绪|就緒)|" +
+            @"[没沒未无無勿]|否认|否認|禁止|严禁|嚴禁|切忌|拒绝|拒絕|(?<![特分區区個个性识識])[别別]|(?:^|[，。；\s])莫|" +
+            @"ない|ません|なかった|ずに|ぬこと|だめ|ダメ|不可|禁じ|(?:^|\s)(?:안|못)\s|않|없|지\s*못|지\s*말|지\s*마|금지|아니|아닙|" +
+            @"\b(?:nicht|nie|niemals|kein(?:e|en|er|em|es)?|ohne|verboten|pas|jamais|sans|aucun(?:e)?|interdit|" +
+            @"nunca|nadie|nada|sin|ning[uú]n(?:a|o)?|prohibid[oa]|não|nem|sem|ninguém|proibid[oa]|non|mai|nessun[oa]?|senza|vietat[oa])\b|" +
+            @"\b(?:не|нет|ни|никогда|нельзя|без|запрещено|لا|لم|لن|ليس|ليست|بدون|ممنوع|يحظر)\b",
+            StatusOptions);
+
         private static readonly Regex Condition = new Regex(
             @"\b(?:if|unless|provided|assuming|when|whether)\b|如果|假[如使]|若|倘|除非|只要|当.+时|當.+時|是否",
             StatusOptions);
@@ -818,6 +829,21 @@ namespace OfficeTranslate.Core
             StatusOptions);
         private static readonly Regex Parenthetical = new Regex(@"（[^（）]*）|\([^()]*\)|【[^【】]*】|\[[^\[\]]*\]");
 
+        private static readonly Regex ChineseStatusEdge = new Regex(
+            @"^(?:未翻[译譯]|翻[译譯](?:失败|失敗|完成))|(?:未翻[译譯]|翻[译譯](?:失败|失敗|完成))[。！!.\s]*$");
+        private static readonly Regex StatusField = new Regex(
+            @"(?:translation\s+status|翻[译譯]狀態|翻[译譯]状态)\s*[:：]\s*", StatusOptions);
+        private static readonly Regex EnglishStatusEdge = new Regex(
+            @"(?:^|[\W_])(?:not\s+(?:yet\s+)?translated|translation\s+(?:failed|completed?|pending|in\s+progress)|failed\s+to\s+translate)(?=[\W_]|$)",
+            StatusOptions);
+
+        private static bool HasStatusNote(string text)
+        {
+            var body = StatusField.Replace(text, "");
+            return StatusOnly.IsMatch(Compact(body)) || WithoutStatus(body) != body ||
+                EnglishStatusEdge.IsMatch(body) || ChineseStatusEdge.IsMatch(body);
+        }
+
         private static string WithoutStatus(string text)
         {
             var body = Parenthetical.Replace(text, m => StatusOnly.IsMatch(Compact(m.Value)) ? "" : m.Value);
@@ -913,6 +939,29 @@ namespace OfficeTranslate.Core
         private static readonly Regex HeadLabel = new Regex(@"\G(?:" + Enclosed + "|" + BracketLabels + ")");
         private static readonly Regex ChoiceNumbers = new Regex(Enclosed + "|" + BracketLabels +
             @"|(?:^|\s)" + LabelValue + @"[.．、)）]\s*(?=\S)");
+
+        private static int SubstantiveBrackets(string prose)
+        {
+            // Allocation has already removed protected spans. Ignore the same
+            // single-character and numbered labels used by the choice check.
+            const string opening = "（(【[［〔〖〘〚〈{｛";
+            const string closing = "）)】]］〕〗〙〛〉}｝";
+            var stack = new Stack<(char End, int Start)>();
+            var count = 0;
+            for (int i = 0; i < prose.Length; i++)
+            {
+                var index = opening.IndexOf(prose[i]);
+                if (index >= 0) stack.Push((closing[index], i));
+                else if (stack.Count != 0 && stack.Peek().End == prose[i])
+                {
+                    var start = stack.Pop().Start;
+                    var label = HeadLabel.Match(prose, start);
+                    if (label.Success && label.Length == i - start + 1) continue;
+                    if (prose.Substring(start + 1, i - start - 1).Any(char.IsLetter)) count++;
+                }
+            }
+            return count;
+        }
 
         private static int NumberedItems(string text)
         {
@@ -1104,6 +1153,12 @@ namespace OfficeTranslate.Core
                 StatusOnly.IsMatch(Compact(after)))
                 return Reject(plan, Rejection.Copy);
             if (output == term) return Reject(plan, Rejection.Copy);
+            // A stripped note must never survive in the allocated writeback text.
+            if (HasStatusNote(after) && !HasStatusNote(before)) return Reject(plan, Rejection.Copy);
+            if (OrdinaryNegation.IsMatch(NegativeCondition.Replace(before, "")) !=
+                OrdinaryNegation.IsMatch(NegativeCondition.Replace(after, "")) ||
+                SubstantiveBrackets(before) > SubstantiveBrackets(after))
+                return Reject(plan, Rejection.Structure);
             if (after.Any(char.IsLetterOrDigit) && HasSuspiciousRepetition(after)) return Reject(plan, Rejection.Repetition);
             var kind = IsCompleteTranslation(before, progress, settings) ? ParagraphKind.Clean : ParagraphKind.Warning;
             return new Verdict(plan.State(kind, allocation.Text, allocation.Anchors));

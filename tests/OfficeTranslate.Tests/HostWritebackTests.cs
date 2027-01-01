@@ -272,6 +272,47 @@ namespace OfficeTranslate.Tests
         }
 
         [DataTestMethod]
+        [DataRow("Do not start the machine.", "启动设备。", null, null)]
+        [DataRow("Never open the valve.", "打开阀门。", null, null)]
+        [DataRow("Close the hatch.", "不要关闭舱门。", null, null)]
+        [DataRow("Do not start the machine.", "请勿启动设备。", null, "请勿启动设备。")]
+        [DataRow("Never open the valve.", "禁止打开阀门。", null, "禁止打开阀门。")]
+        [DataRow("Do not open the lid.", "不要打开盖子。", null, "不要打开盖子。")]
+        [DataRow("Close the hatch.", "关闭舱门。", null, "关闭舱门。")]
+        [DataRow("The order is ready.", "订单已就绪。（未翻译）", null, null)]
+        [DataRow("The parcel arrived.", "翻译完成：包裹已到达。", null, null)]
+        [DataRow("Check the invoice.", "核对发票。 Translation failed", null, null)]
+        [DataRow("The order is ready.", "订单已就绪。（未翻译）", "订单已就绪。", "订单已就绪。")]
+        [DataRow("Translation status: Not translated", "翻译状态：未翻译", null, "翻译状态：未翻译")]
+        public async Task PowerPointSentenceVerdict(string source, string first, string? retry, string? replacement)
+        {
+            using var pump = OfficeUiDispatcherTests.StartPumpingSta();
+            var ui = pump.Dispatcher;
+            var office = new Host("PowerPoint", ui);
+            var settings = PromptEchoTests.Settings();
+            var handler = new PromptEchoTests.Handler();
+            handler.Reply = _ => handler.Inputs.Count == 1 ? first : retry ?? first;
+            using var client = new TranslationClient(handler);
+            var accepted = replacement != null;
+            for (var pass = 1; pass <= 2; pass++)
+            {
+                var bilingual = settings.BilingualMode = pass == 2;
+                var buffer = new Buffer(source, 255, 16711680);
+                var summary = new TranslationTaskSummary(1);
+                var targets = await ui.InvokeAsync(() => office.PowerPointTargets("range", buffer));
+                var method = Service("PowerPoint").GetMethod("TranslateTargetsAsync", Private)!;
+                await (Task)method.Invoke(null, new object[] { targets, client, settings, CancellationToken.None,
+                    new Action<string>(_ => { }), ui, summary })!;
+                Assert.AreEqual(accepted ? (bilingual ? source + "\r" : "") + replacement : source, buffer.Text);
+                Assert.AreEqual(accepted ? 1 : 0, buffer.Writes);
+                Assert.AreEqual(accepted && !bilingual ? 1 : 0, summary.Translated);
+                Assert.AreEqual(accepted ? 0 : 1, summary.NeedsReview);
+                Assert.AreEqual(accepted && bilingual ? 1 : 0, summary.CacheHits);
+                Assert.AreEqual(accepted ? retry == null ? 1 : 2 : pass * 2, handler.Inputs.Count);
+            }
+        }
+
+        [DataTestMethod]
         [DataRow("W/Bond", "W/Bond → 湿键合 / 金线键合", null, null)]
         [DataRow("W/Bond", "W/Bond → 湿键合 / 金线键合", "⟦OT_KEEP_0001⟧", "")]
         [DataRow("예상", "①预计 ②预期", null, null)]
