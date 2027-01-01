@@ -109,7 +109,8 @@ namespace OfficeTranslate.Core
             foreach (var segment in segments)
                 if (!TryNormalize(restored, segment.Key, out restored))
                     throw new ProtectedContentException("翻译模型返回了不匹配的保护标记定界符。");
-            EnsureNoUnknownTokenFragments(restored, owner, segments);
+            if (!ValidProtocol(Plans[owner].Text, restored, segments.Select(s => s.Key)))
+                throw new ProtectedContentException("翻译模型返回了无法识别的保护标记。");
             var ordered = segments.Select(s => (Segment: s, Index: restored.IndexOf(s.Key, StringComparison.Ordinal)))
                 .OrderBy(x => x.Index);
             var output = new StringBuilder();
@@ -170,7 +171,7 @@ namespace OfficeTranslate.Core
         {
             result = text;
             var sequence = int.Parse(Regex.Match(canonical, @"\d+").Value);
-            var separator = @"[\s_\-:：.．＿－\u200B-\u200D\uFEFF]*";
+            var separator = MarkerSeparator;
             var pattern = @"(?<left>[\p{Ps}<＜]\s*)?[OＯ]" + separator + @"[TＴ]" + separator +
                 @"[KＫ]" + separator + @"[EＥ]" + separator + @"[EＥ]" + separator + @"[PＰ]" +
                 separator + @"[0０]*" + BuildDigitPattern(sequence) + @"(?!\d)(?<right>\s*[\p{Pe}>＞])?";
@@ -193,27 +194,25 @@ namespace OfficeTranslate.Core
             return result.ToString();
         }
 
-        private void EnsureNoUnknownTokenFragments(string text, int owner, KeyValuePair<string, string>[] segments)
+        private const string MarkerSeparator = @"[\s_\-:：.．＿－\u200B-\u200D\uFEFF]*";
+        private static readonly Regex Protocol = new Regex(
+            @"⟦OT_KEEP_\d+⟧|[⟦⟧]|[OＯ]" + MarkerSeparator + @"[TＴ]" + MarkerSeparator +
+            @"(?:[KＫ]" + MarkerSeparator + @"[EＥ]" + MarkerSeparator + @"[EＥ]" + MarkerSeparator +
+            @"[PＰ]|[SＳ]" + MarkerSeparator + @"[EＥ]" + MarkerSeparator + @"[GＧ])" +
+            @"(?:[_＿:：.\-－]\s*[\p{L}\d]+|\d+)?",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        internal static bool ValidProtocol(string source, string candidate, IEnumerable<string>? issued = null)
         {
-            if (_segments.Count == 0 && !text.Contains("KEEP")) return;
-
-            var withoutKnownTokens = text;
-            foreach (Match literal in Regex.Matches(Plans[owner].Text, @"⟦OT_KEEP_\d+⟧"))
+            var allowed = Protocol.Matches(source).Cast<Match>().Select(m => m.Value)
+                .Concat(issued ?? Enumerable.Empty<string>())
+                .GroupBy(value => value).ToDictionary(g => g.Key, g => g.Count());
+            foreach (Match marker in Protocol.Matches(candidate))
             {
-                var position = withoutKnownTokens.IndexOf(literal.Value, StringComparison.Ordinal);
-                if (position >= 0) withoutKnownTokens = withoutKnownTokens.Remove(position, literal.Length);
+                if (!allowed.TryGetValue(marker.Value, out var count) || count == 0) return false;
+                allowed[marker.Value]--;
             }
-            foreach (var segment in segments)
-                withoutKnownTokens = withoutKnownTokens.Replace(segment.Key, string.Empty);
-
-            var separator = @"[\s_\-:：.．＿－\u200B-\u200D\uFEFF]*";
-            var markerName = @"[OＯ]" + separator + @"[TＴ]" + separator +
-                @"[KＫ]" + separator + @"[EＥ]" + separator + @"[EＥ]" + separator + @"[PＰ]";
-            var bracketedFragment = @"[\p{Ps}\p{Pi}<＜]\s*" + markerName;
-            var numberedFragment = markerName + separator + @"\d+";
-            if (Regex.IsMatch(withoutKnownTokens, bracketedFragment + "|" + numberedFragment,
-                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
-                throw new ProtectedContentException("翻译模型返回了无法识别的保护标记。");
+            return true;
         }
     }
 
@@ -228,7 +227,7 @@ namespace OfficeTranslate.Core
             int hangul = 0, kana = 0, han = 0, latin = 0, cyrillic = 0, arabic = 0;
             foreach (var character in text)
             {
-                if (!char.IsLetter(character)) continue;
+                if (!char.IsLetter(character) && !IsExtendedLetter(character)) continue;
                 if (IsHangul(character)) hangul++;
                 else if (IsHiragana(character) || IsKatakana(character)) kana++;
                 else if (IsHan(character) || IsBopomofo(character)) han++;
@@ -278,11 +277,63 @@ namespace OfficeTranslate.Core
             return false;
         }
 
+        internal static int ScalarLength(string text, int index) => char.IsSurrogatePair(text, index) ? 2 : 1;
+
+        internal static bool IsMark(string text, int index)
+        {
+            var category = char.GetUnicodeCategory(text, index);
+            return category == System.Globalization.UnicodeCategory.NonSpacingMark ||
+                category == System.Globalization.UnicodeCategory.SpacingCombiningMark ||
+                category == System.Globalization.UnicodeCategory.EnclosingMark;
+        }
+
+        // .NET Framework 4.8 predates these script extensions. Keep the
+        // ranges here so detection, protection and splitting use the same data.
+        internal static bool IsLetter(string text, int index)
+        {
+            if (char.IsLetter(text, index)) return true;
+            return IsExtendedLetter(Scalar(text, index));
+        }
+
+        internal static int Scalar(string text, int index) => char.IsSurrogatePair(text, index)
+            ? char.ConvertToUtf32(text, index) : text[index];
+
+        private static bool IsExtendedLetter(int scalar)
+        {
+            return scalar >= 0x1C80 && scalar <= 0x1C8A ||
+                scalar >= 0x1E030 && scalar <= 0x1E06D ||
+                scalar >= 0x0870 && scalar <= 0x0887 ||
+                scalar >= 0x08A0 && scalar <= 0x08C9 ||
+                scalar >= 0xA7B0 && scalar <= 0xA7CA ||
+                scalar >= 0x1DF00 && scalar <= 0x1DF1E ||
+                scalar >= 0x20000 && scalar <= 0x2A6DF ||
+                scalar >= 0x2A700 && scalar <= 0x2EBE0 ||
+                scalar >= 0x30000 && scalar <= 0x323AF;
+        }
+
+        internal static bool HasLetter(string text)
+        {
+            for (var i = 0; i < text.Length; i += ScalarLength(text, i))
+                if (IsLetter(text, i)) return true;
+            return false;
+        }
+
         internal static bool ContainsSourceLetter(string text, string sourceLanguage)
         {
-            foreach (var character in text)
-                if (IsSourceLetter(character, sourceLanguage)) return true;
+            for (var i = 0; i < text.Length; i += ScalarLength(text, i))
+                if (IsSourceLetter(text, i, sourceLanguage)) return true;
             return false;
+        }
+
+        internal static bool IsSourceLetter(string text, int index, string language)
+        {
+            if (!IsLetter(text, index)) return false;
+            var scalar = Scalar(text, index);
+            if (scalar >= 0x1E030 && scalar <= 0x1E06D) return language == "俄语";
+            if (scalar >= 0x20000) return language == "简体中文" || language == "繁體中文" ||
+                language == "日语" || language == "韩语";
+            if (scalar >= 0x1DF00 && scalar <= 0x1DF1E) return IsSourceLetter('A', language);
+            return IsSourceLetter(text[index], language);
         }
 
         internal static bool IsWordConnector(char character)
@@ -344,7 +395,7 @@ namespace OfficeTranslate.Core
 
         internal static bool IsSourceLetter(char character, string sourceLanguage)
         {
-            if (!char.IsLetter(character)) return false;
+            if (!char.IsLetter(character) && !IsExtendedLetter(character)) return false;
             switch (sourceLanguage)
             {
                 case "简体中文":
@@ -374,7 +425,7 @@ namespace OfficeTranslate.Core
 
         internal static bool IsLatin(char c) =>
             (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '\u00C0' && c <= '\u024F') || (c >= '\u1E00' && c <= '\u1EFF') ||
-            (c >= '\uFF21' && c <= '\uFF5A');
+            (c >= '\uA7B0' && c <= '\uA7CA') || (c >= '\uFF21' && c <= '\uFF5A');
 
         internal static bool IsHan(char c) =>
             (c >= '\u3400' && c <= '\u4DBF') || (c >= '\u4E00' && c <= '\u9FFF') ||
@@ -392,11 +443,11 @@ namespace OfficeTranslate.Core
             (c >= '\uD7B0' && c <= '\uD7FF');
 
         internal static bool IsCyrillic(char c) =>
-            (c >= '\u0400' && c <= '\u052F') || (c >= '\u2DE0' && c <= '\u2DFF') ||
+            (c >= '\u1C80' && c <= '\u1C8A') || (c >= '\u0400' && c <= '\u052F') || (c >= '\u2DE0' && c <= '\u2DFF') ||
             (c >= '\uA640' && c <= '\uA69F');
 
         internal static bool IsArabic(char c) =>
-            (c >= '\u0600' && c <= '\u06FF') || (c >= '\u0750' && c <= '\u077F') ||
+            (c >= '\u0870' && c <= '\u0887') || (c >= '\u0600' && c <= '\u06FF') || (c >= '\u0750' && c <= '\u077F') ||
             (c >= '\u08A0' && c <= '\u08FF') || (c >= '\uFB50' && c <= '\uFDFF') ||
             (c >= '\uFE70' && c <= '\uFEFF');
     }

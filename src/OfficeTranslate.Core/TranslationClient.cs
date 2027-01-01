@@ -72,7 +72,7 @@ namespace OfficeTranslate.Core
             cancellationToken.ThrowIfCancellationRequested();
             var glossary = new TextGlossary(settings.Glossary);
             var plans = ParagraphPlan.Analyze(text, settings.SourceLanguage, glossary);
-            if (!text.Any(char.IsLetter)) return new TranslationResult(plans.Select(p => p.State(ParagraphKind.Skipped, p.Text)));
+            if (!SourceLanguageProtector.HasLetter(text)) return new TranslationResult(plans.Select(p => p.State(ParagraphKind.Skipped, p.Text)));
             settings.Validate();
             Configure(settings);
             var cacheKey = TranslationSessionCache.CreateKey(settings, text);
@@ -104,22 +104,22 @@ namespace OfficeTranslate.Core
                     results.AddRange(await TranslateBlockAsync(block, settings, cancellationToken).ConfigureAwait(false));
                     continue;
                 }
-                var pieces = new List<ParagraphState>();
+                var pieces = new List<(ParagraphPlan Plan, ParagraphState State)>();
                 var prompts = new List<PromptDescriptor>();
                 foreach (var fragment in plan.Split(max))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     try
                     {
-                        pieces.Add(fragment.Local() ?? await TranslateSingleAsync(fragment, settings, cancellationToken, prompts).ConfigureAwait(false));
+                        pieces.Add((fragment, fragment.Local() ?? await TranslateSingleAsync(fragment, settings, cancellationToken, prompts).ConfigureAwait(false)));
                     }
                     catch (EmptyTranslationResponseException) when (plans.Length > 1)
                     {
-                        pieces.Add(fragment.State(ParagraphKind.Failed, fragment.Text));
+                        pieces.Add((fragment, fragment.State(ParagraphKind.Failed, fragment.Text)));
                     }
-                    if (pieces.Last().Kind == ParagraphKind.Failed) break;
+                    if (pieces.Last().State.Kind == ParagraphKind.Failed) break;
                 }
-                results.Add(pieces.Count == 1 && pieces[0].Source == plan.Text ? pieces[0] : Merge(plan, pieces, settings, prompts));
+                results.Add(pieces.Count == 1 && pieces[0].State.Source == plan.Text ? pieces[0].State : Merge(plan, pieces, settings, prompts));
             }
             var completed = new TranslationResult(results);
             TranslationSessionCache.TryStoreCompleted(cacheKey, text, completed, cancellationToken);
@@ -668,12 +668,31 @@ namespace OfficeTranslate.Core
             @"翻[译譯]|译文|譯文|翻訳|번역|\btranslat\w*\b|\btradu\w*\b|übersetz",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-        private static readonly Regex TranslatorRole = new Regex(
-            @"\b(?:you are|you['’]re|i am|i['’]m|we are|he is|she is|they are|(?:he|she|it)['’]s)\s+" +
+        private const string RoleStatement =
+            @"(?:you are|you['’]re|i am|i['’]m|we are|he is|she is|they are|(?:he|she|it)['’]s)\s+" +
             @"(?:(?:a|an|the)\s+)?(?:professional\s+)?(?:translator|interpreter)\b|" +
             @"(?:你|您|我|他|她|我们|我們|你们|你們)(?:是|担任|擔任)(?:一[名位个個])?(?:专业|專業)?翻[译譯]|" +
-            @"(?:私は|あなたは)(?:プロの)?翻訳者|(?:당신은|나는|저는)\s*(?:전문\s*)?번역가",
+            @"(?:私は|あなたは)(?:プロの)?翻訳者|(?:당신은|나는|저는)\s*(?:전문\s*)?번역가";
+        private static readonly Regex TranslatorRole = new Regex(
+            @"^\s*(?:" + RoleStatement + @")\s*[.。!！]?\s*$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        private static readonly Regex QuotedRole = new Regex(
+            @"[“「『""‘]\s*(?:" + RoleStatement + @")\s*[.。!！]?\s*[”」』""’]",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        private static bool SupportsRole(string source, string candidate)
+        {
+            if (TranslatorRole.IsMatch(source)) return TranslatorRole.IsMatch(candidate);
+            var original = QuotedRole.Match(source);
+            var translated = QuotedRole.Match(candidate);
+            if (!original.Success || !translated.Success) return false;
+            // Quoting a role in a sentence also requires the surrounding
+            // statement to survive. A bare quoted role cannot replace it.
+            return HasContext(source, original) == HasContext(candidate, translated);
+
+            bool HasContext(string text, Match quote) =>
+                text.Remove(quote.Index, quote.Length).Any(char.IsLetter);
+        }
 
         private static readonly Regex SourcePreamble = new Regex(
             @"^\s*(?:(?<dialogue>用户提供的?原文[为是]|用戶提供的?原文[為是])|原文\s*[:：])\s*[:：]?\s*" +
@@ -697,24 +716,42 @@ namespace OfficeTranslate.Core
                 return "";
             }
             else if (offset > 0) bodyStart = 0;
-            var keep = Math.Min(labels.Count, plan.LabelsAtStart.Count);
-            var prefix = string.Concat(plan.LabelsAtStart.Take(plan.LabelsAtStart.Count - keep)) +
-                string.Concat(labels.Skip(labels.Count - keep));
-            if (plan.LabelsAtStart.Count > 0)
+            var native = plan.NativeHead;
+            var keep = Math.Min(labels.Count, native.Count);
+            var prefix = string.Concat(native.Take(native.Count - keep)) + string.Concat(labels.Skip(labels.Count - keep));
+            if (native.Count > 0)
                 prefix = plan.Text.Substring(0, plan.Text.Length - plan.Text.TrimStart().Length) + prefix.TrimStart();
             start = prefix.Length;
             removed = bodyStart;
             return prefix + candidate.Substring(bodyStart).TrimEnd();
         }
 
-        private static readonly Regex StatusOnly = new Regex(
-            @"^(?:(?:(?:尚|还|還|仍|暂|暫)?未|没有|沒有|无法|無法|不能|未能|已|已经|已經)翻[译譯]|翻[译譯](?:失败|失敗|完成|成功|中|(?:尚|還|还)?未(?:完成|成功))|" +
-            @"(?:未|尚未|已)?完成翻[译譯]|好的|收到|ok|okay|done|yes|sorry|untranslated|" +
+        private const string StatusModifier =
+            @"(?:已(?:经|經)?|刚|剛|(?:尚|还|還|仍|暂|暫)?未|没有|沒有|未能|无法|無法|不能|不)";
+        private const string StatusOutcome = @"(?:失败|失敗|完成|成功|结束|結束|完毕|完畢)";
+        private const string StatusPhrase =
+            @"(?:" + StatusModifier + @"?翻[译譯]" + StatusModifier + @"?" + StatusOutcome + @"了?|" +
+            StatusModifier + @"翻[译譯]|翻[译譯]中|" +
+            @"(?:(?:暂|暫|尚|仍)?[无無]|没有|沒有|未有)(?:[译譯]文|翻[译譯](?:结果|結果)?)|" +
+            StatusModifier + @"?完成翻[译譯]|好的|收到|ok|okay|done|yes|sorry|untranslated|" +
             @"(?:not(?:yet)?(?:been)?|never|already|successfully|partially)?translated(?:yet|successfully)?|" +
             @"(?:failed|unable|couldnot|cannot|cant|didnot|didnt)(?:to)?translate|" +
             @"translation(?:has(?:been)?|is|was)?(?:failed|failure|complete|completed|done|successful|pending|inprogress|not(?:yet)?completed?)|" +
-            @"(?:completed?|finished)translation)+$",
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            @"(?:completed?|finished)translation)";
+        private const RegexOptions StatusOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+        private static readonly Regex StatusOnly = new Regex(@"^(?:" + StatusPhrase + @")+$", StatusOptions);
+        private static readonly Regex StatusEdges = new Regex(
+            @"^[\W_]*(?:" + StatusPhrase + @")[\W_]+|[\W_]+(?:" + StatusPhrase + @")[\W_]*$",
+            StatusOptions);
+        private static readonly Regex Parenthetical = new Regex(@"（[^（）]*）|\([^()]*\)|【[^【】]*】|\[[^\[\]]*\]");
+
+        private static string WithoutStatus(string text)
+        {
+            var body = Parenthetical.Replace(text, m => StatusOnly.IsMatch(Compact(m.Value)) ? "" : m.Value);
+            // A note can occur on both sides of the same body.
+            for (var pass = 0; pass < 2; pass++) body = StatusEdges.Replace(body, "");
+            return body;
+        }
 
         private enum Rejection { None, Empty, Structure, Echo, Header, Choices, Quota, Copy, Repetition }
 
@@ -736,9 +773,14 @@ namespace OfficeTranslate.Core
         private static bool Echo(string source, string candidate, TranslationSettings settings, PromptDescriptor prompt)
         {
             foreach (var clause in prompt.Clauses)
-                if (candidate.IndexOf(clause, StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    source.IndexOf(clause, StringComparison.OrdinalIgnoreCase) < 0 &&
-                    !(clause == prompt.Role && TranslatorRole.IsMatch(source))) return true;
+            {
+                if (candidate.IndexOf(clause, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                if (clause == prompt.Role)
+                {
+                    if (!SupportsRole(source, candidate)) return true;
+                }
+                else if (source.IndexOf(clause, StringComparison.OrdinalIgnoreCase) < 0) return true;
+            }
             if (!TranslationTopic.IsMatch(source) && (ModelControl.IsMatch(candidate) || TranslationRequest.IsMatch(candidate))) return true;
             var custom = settings.CustomInstructions?.Trim() ?? "";
             return custom.Length >= 12 && candidate.IndexOf(custom, StringComparison.OrdinalIgnoreCase) >= 0 &&
@@ -754,13 +796,23 @@ namespace OfficeTranslate.Core
             for (var i = 0; i < text.Length; i++)
             {
                 var ch = text[i];
-                if (stack.Count == 0 && (ch == '（' || ch == '('))
+                if (stack.Count == 0)
                 {
                     var number = ParenthesizedNumber.Match(text, i);
                     if (number.Success)
                     {
                         visible.Append(number.Value);
                         i += number.Length - 1;
+                        continue;
+                    }
+                    // Unicode enclosed numbers have a numeric value but
+                    // are neither decimal digits nor ordinary number words.
+                    if (char.GetUnicodeCategory(ch) == System.Globalization.UnicodeCategory.OtherNumber &&
+                        char.GetNumericValue(ch) >= 0 && (ch >= '①' && ch <= '⒛' ||
+                        ch >= '⓪' && ch <= '⓿' || ch >= '❶' && ch <= '➓' ||
+                        ch >= '㉑' && ch <= '㉟' || ch >= '㊱' && ch <= '㊿'))
+                    {
+                        visible.Append('①');
                         continue;
                     }
                 }
@@ -780,10 +832,12 @@ namespace OfficeTranslate.Core
         };
 
         private const string NumberInBrackets =
-            @"[（(]\s*(?:[一二三四五六七八九十百]+|\d+|[A-Za-zＡ-Ｚａ-ｚ]|[Ⅰ-Ⅻ])\s*[）)]";
+            @"(?:\(\s*" + NumberLabel + @"\s*\)|（\s*" + NumberLabel + @"\s*）|【\s*" +
+            NumberLabel + @"\s*】|\[\s*" + NumberLabel + @"\s*\]|［\s*" + NumberLabel + @"\s*］)";
+        private const string NumberLabel = @"(?:[一二三四五六七八九十百]+|\d+|[A-Za-zＡ-Ｚａ-ｚ]|[Ⅰ-Ⅻ])";
         private static readonly Regex ParenthesizedNumber = new Regex(@"\G" + NumberInBrackets);
         private static readonly Regex ChoiceNumbers = new Regex(
-            @"[①-⑳❶-❿㊱-㊿]|" + NumberInBrackets + @"|(?:^|\s)[0-9Ａ-Ｚa-zA-Z]+[.、)）]\s*(?=\S)");
+            @"①|" + NumberInBrackets + @"|(?:^|\s)[0-9Ａ-Ｚa-zA-Z]+[.、)）]\s*(?=\S)");
 
         private static int NumberedItems(string text)
         {
@@ -838,40 +892,65 @@ namespace OfficeTranslate.Core
                     return Reject(plan, Echo(source, raw, settings, prompt) ? Rejection.Echo : Rejection.Structure);
                 }
             }
+            if (!ProtectedTranslationText.ValidProtocol(source, restored))
+                return Reject(plan, Rejection.Structure);
             var leading = restored.Length - restored.TrimStart().Length;
             var candidate = Unwrap(plan, restored.Trim(), out var start, out var removed);
-            var padding = source.Length - source.TrimStart().Length;
-            // Wrapper whitespace belongs to the response. Reapply only the
-            // original paragraph edges, never the whitespace at an internal seam.
-            if (plan.StartsParagraph && padding > 0 && plan.LabelsAtStart.Count == 0)
-            {
-                candidate = source.Substring(0, padding) + candidate;
-                start += padding;
-            }
-            if (plan.EndsParagraph) candidate += source.Substring(source.TrimEnd().Length);
             var bound = fixedSpans?.Select(a => a.Shift(0, start - leading - removed)).ToArray();
+            if (plan.StartsParagraph && plan.EndsParagraph)
+                candidate = PadParagraph(plan, candidate, ref start, ref bound);
+            else
+            {
+                // Keep the model's internal edges until both sides of the
+                // seam are known. Wrapper padding was consumed by Unwrap.
+                if (removed == 0 && leading > 0)
+                {
+                    candidate = restored.Substring(0, leading) + candidate;
+                    start += leading;
+                    bound = bound?.Select(a => a.Shift(0, leading)).ToArray();
+                }
+                candidate += restored.Substring(restored.TrimEnd().Length);
+            }
             return Adjudicate(plan, candidate, start, settings, new[] { prompt }, header, bound, true);
         }
 
-        private static ParagraphState Merge(ParagraphPlan plan, List<ParagraphState> pieces,
+        private static string PadParagraph(ParagraphPlan plan, string text, ref int start, ref Anchor[]? anchors)
+        {
+            var source = plan.Text;
+            var padding = source.Length - source.TrimStart().Length;
+            var delta = padding - (text.Length - text.TrimStart().Length);
+            start += delta;
+            anchors = anchors?.Select(a => a.Shift(0, delta)).ToArray();
+            return source.Substring(0, padding) + text.Trim() + source.Substring(source.TrimEnd().Length);
+        }
+
+        private static ParagraphState Merge(ParagraphPlan plan, List<(ParagraphPlan Plan, ParagraphState State)> pieces,
             TranslationSettings settings, List<PromptDescriptor> prompts)
         {
-            if (pieces.Any(p => p.Kind == ParagraphKind.Failed))
-                return plan.State(ParagraphKind.Failed, plan.Text, echoes: pieces.Sum(p => p.Echoes));
+            if (pieces.Any(p => p.State.Kind == ParagraphKind.Failed))
+                return plan.State(ParagraphKind.Failed, plan.Text, echoes: pieces.Sum(p => p.State.Echoes));
             var anchors = new List<Anchor>();
-            var source = 0;
-            var target = 0;
-            foreach (var piece in pieces)
+            var text = new StringBuilder();
+            foreach (var (fragment, piece) in pieces)
             {
-                anchors.AddRange(piece.Anchors.Select(a => a.Shift(source, target)));
-                source += piece.Source.Length;
-                target += piece.Text.Length;
+                var skip = 0;
+                if (text.Length > 0 && char.IsWhiteSpace(text[text.Length - 1]))
+                    skip = piece.Text.Length - piece.Text.TrimStart().Length;
+                // The fragment still refers to its native labels by their
+                // original paragraph offsets. Check the seam before joining.
+                var bodyLayers = fragment.NativeHead.Count - fragment.LabelsAtStart.Count;
+                if (bodyLayers > 0 && ParagraphPlan.Labels(piece.Text, skip, out _).Count != bodyLayers)
+                    return plan.State(ParagraphKind.Failed, plan.Text);
+                anchors.AddRange(piece.Anchors.Select(a => a.Shift(fragment.Offset, text.Length - skip)));
+                text.Append(piece.Text, skip, piece.Text.Length - skip);
             }
-            var text = string.Concat(pieces.Select(p => p.Text));
-            var labels = ParagraphPlan.Labels(text, 0, out var start);
+            var merged = text.ToString();
+            var labels = ParagraphPlan.Labels(merged, 0, out var start);
             if (labels.Count != plan.LabelsAtStart.Count) return plan.State(ParagraphKind.Failed, plan.Text);
-            var state = Adjudicate(plan, text, start, settings, prompts, false, anchors, false).State;
-            if (state.Kind == ParagraphKind.Clean && pieces.Any(p => p.Kind == ParagraphKind.Warning))
+            Anchor[]? bound = anchors.ToArray();
+            merged = PadParagraph(plan, merged, ref start, ref bound);
+            var state = Adjudicate(plan, merged, start, settings, prompts, false, bound, false).State;
+            if (state.Kind == ParagraphKind.Clean && pieces.Any(p => p.State.Kind == ParagraphKind.Warning))
                 return plan.State(ParagraphKind.Warning, state.Text, state.Anchors.ToArray());
             return state;
         }
@@ -882,7 +961,7 @@ namespace OfficeTranslate.Core
             var source = plan.Text;
             if (prompts.Any(prompt => Echo(source, candidate, settings, prompt))) return Reject(plan, Rejection.Echo);
             if (candidate.Length <= start || ParagraphSeparators.IsMatch(candidate) ||
-                candidate.Contains("OT_SEG_") && !source.Contains("OT_SEG_")) return Reject(plan, Rejection.Structure);
+                !ProtectedTranslationText.ValidProtocol(source, candidate)) return Reject(plan, Rejection.Structure);
             if (header && Regex.IsMatch(candidate, "[?？]") && !Regex.IsMatch(source, "[?？]"))
                 return Reject(plan, Rejection.Header);
             var allocation = Allocation.Match(plan, candidate, start, correct, bound);
@@ -899,15 +978,18 @@ namespace OfficeTranslate.Core
                 Regex.IsMatch(suffix, @"^\s*(?:（[^（）\r\n]+）|\([^()\r\n]+\))$");
             var normal = output == term && plan.Required.Any(s => s.Kind == SpanKind.Technical) &&
                 !before.Any(char.IsLetter);
-            if ((gloss || normal) && !StatusOnly.IsMatch(Compact(after)) && !plan.Terms.Any())
-                return new Verdict(plan.State(ParagraphKind.ModelSame, source));
             var sourceBody = Compact(before);
-            var translatedBody = Compact(after);
-            if (sourceBody.Length > 0 ? IsCopy(sourceBody, translatedBody) : StatusOnly.IsMatch(translatedBody))
+            var progress = WithoutStatus(after);
+            var translatedBody = Compact(progress);
+            if ((gloss || normal) && !StatusOnly.IsMatch(translatedBody) && !plan.Terms.Any())
+                return new Verdict(plan.State(ParagraphKind.ModelSame, source));
+            if (sourceBody.Length > 0 ? IsCopy(sourceBody, translatedBody) ||
+                IsCopy(sourceBody, Compact(after)) || translatedBody == sourceBody + sourceBody :
+                StatusOnly.IsMatch(Compact(after)))
                 return Reject(plan, Rejection.Copy);
             if (output == term) return Reject(plan, Rejection.Copy);
             if (HasSuspiciousRepetition(output)) return Reject(plan, Rejection.Repetition);
-            var kind = IsCompleteTranslation(before, after, settings) ? ParagraphKind.Clean : ParagraphKind.Warning;
+            var kind = IsCompleteTranslation(before, progress, settings) ? ParagraphKind.Clean : ParagraphKind.Warning;
             return new Verdict(plan.State(kind, allocation.Text, allocation.Anchors));
         }
 

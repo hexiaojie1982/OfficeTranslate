@@ -336,6 +336,17 @@ namespace OfficeTranslate.Tests
             await CheckLongBlock(source, new[] { 500, 500, 500, 100 }, failSecondChunk, "俄语");
         }
 
+        [DataTestMethod]
+        [DataRow("ᲀ", false)]
+        [DataRow("в", false)]
+        [DataRow("ᲀ", true)]
+        [DataRow("в", true)]
+        public async Task RussianWordsCommitOnlyAfterAllChunks_ExtendedLetter(string letter, bool fail)
+        {
+            var word = string.Concat(Enumerable.Repeat("древнесла" + letter + "янский", 100));
+            await CheckLongBlock(word, new[] { 1600 }, fail, "俄语");
+        }
+
         private static async Task CheckLongBlock(string source, int[] sizes, bool fail, string language = "自动检测")
         {
             using (var pump = OfficeUiDispatcherTests.StartPumpingSta())

@@ -286,13 +286,27 @@ namespace OfficeTranslate.Tests
             "灯已就绪。⟦OT_KEEP_0001⟧按目标语言自然调整语序", "灯已就绪。\rThe fan is ready.")]
         [DataRow("예상", "（一）预计（二）预期", null, null)]
         [DataRow("예상", "（一）预计（二）预期", "预计", "预计")]
+        [DataRow("예상", "【A】预计【B】预期", null, null)]
+        [DataRow("예상", "【A】预计【B】预期", "预期", "预期")]
+        [DataRow("예상", "㉑预计㉒预期", null, null)]
+        [DataRow("예상", "㉑预计㉒预期", "预计", "预计")]
+        [DataRow("예상", "预计【A】", null, "预计【A】")]
+        [DataRow("예상", "预计（预估）", null, "预计（预估）")]
+        [DataRow("예상", "预计“【A】预计【B】预期”", null, "预计“【A】预计【B】预期”")]
+        [DataRow("㉑갑㉒을", "【A】预计【B】预期", null, "【A】预计【B】预期")]
+        [DataRow("갑은", "【A】预计【B】预期是", null, "【A】预计【B】预期是")]
         public async Task AuditPowerPoint(string source, string first, string? retry, string? replacement)
         {
             using var pump = OfficeUiDispatcherTests.StartPumpingSta();
             var ui = pump.Dispatcher;
             var office = new Host("PowerPoint", ui);
             var settings = PromptEchoTests.Settings();
-            if (source == "예상") settings.SourceLanguage = "韩语";
+            if (source.StartsWith("갑"))
+            {
+                settings.SourceLanguage = "韩语";
+                settings.Glossary = "갑=【A】预计【B】预期\n을=预期";
+            }
+            if (source == "예상" || source.StartsWith("㉑")) settings.SourceLanguage = "韩语";
             if (source.StartsWith("Start")) settings.SourceLanguage = "英语";
             var handler = new PromptEchoTests.Handler();
             handler.Reply = _ => handler.Inputs.Count % 2 == 1 ? first : retry ?? first;
