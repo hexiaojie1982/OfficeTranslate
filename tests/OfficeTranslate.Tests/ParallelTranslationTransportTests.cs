@@ -69,7 +69,8 @@ namespace OfficeTranslate.Tests
                     try
                     {
                         var settings = new TranslationSettings { Provider = ProviderKind.OpenAiCompatible,
-                            BaseUrl = $"http://127.0.0.1:{port}/v1", Model = Guid.NewGuid().ToString(), TargetLanguage = "简体中文" };
+                            BaseUrl = $"http://127.0.0.1:{port}/v1", Model = Guid.NewGuid().ToString(),
+                            SourceLanguage = "自动检测", TargetLanguage = "简体中文" };
                         var texts = new[] { "First source sentence.", "Second source sentence.", "Third source sentence.", "Fourth source sentence." };
                         var results = await Task.WhenAll(texts.Select(text => Task.Run(() =>
                             client.TranslateDetailedAsync(text, settings, deadline.Token))));

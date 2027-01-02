@@ -28,7 +28,7 @@ namespace OfficeTranslate.Core
                 var settings = _json.Deserialize<TranslationSettings>(serialized) ?? new TranslationSettings();
                 // Ribbon language choices and bilingual mode are session-only. Ignore
                 // values left behind by older versions of settings.json.
-                settings.SourceLanguage = "自动检测";
+                settings.SourceLanguage = "韩语";
                 settings.TargetLanguage = "简体中文";
                 settings.BilingualMode = false;
                 if (serialized.IndexOf("\"TranslationStyle\"", StringComparison.OrdinalIgnoreCase) < 0)

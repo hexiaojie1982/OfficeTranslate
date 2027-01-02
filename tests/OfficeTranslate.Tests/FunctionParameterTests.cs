@@ -22,9 +22,37 @@ namespace OfficeTranslate.Tests
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
         private static readonly CancellationToken Token = CancellationToken.None;
         private static TranslationSettings Settings(bool enabled) => new TranslationSettings {
-            Provider = ProviderKind.OpenAiCompatible, Model = "qwen4",
+            Provider = ProviderKind.OpenAiCompatible, Model = "qwen4", SourceLanguage = "自动检测",
             BaseUrl = "http://localhost:8000/v1", FunctionParametersEnabled = enabled
         };
+
+        [DataTestMethod]
+        [DataRow("new", null, true)]
+        [DataRow("missing", null, true)]
+        [DataRow("empty", "", true)]
+        [DataRow("whitespace", " \t\r\n", true)]
+        [DataRow("legacy without switch", @"{""Model"":""old"",""SourceLanguage"":""英语"",""TargetLanguage"":""日语"",""BilingualMode"":true}", true)]
+        [DataRow("saved off", @"{""Model"":""old"",""SourceLanguage"":""自动检测"",""TargetLanguage"":""英语"",""FunctionParametersEnabled"":false}", false)]
+        [DataRow("saved on", @"{""Model"":""old"",""SourceLanguage"":""英语"",""TargetLanguage"":""日语"",""FunctionParametersEnabled"":true}", true)]
+        public void SessionDefaultsAndSavedFunctionParameters(string scenario, string? raw, bool expectedEnabled)
+        {
+            var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                if (raw != null) File.WriteAllText(path, raw, Encoding.UTF8);
+                var settings = scenario == "new" ? new TranslationSettings() : new SettingsStore(path).Load();
+
+                Assert.AreEqual("韩语", settings.SourceLanguage);
+                Assert.AreEqual("简体中文", settings.TargetLanguage);
+                Assert.IsFalse(settings.BilingualMode);
+                Assert.AreEqual(expectedEnabled, settings.FunctionParametersEnabled);
+                if (!string.IsNullOrWhiteSpace(raw)) Assert.AreEqual("old", settings.Model);
+            }
+            finally
+            {
+                File.Delete(path);
+            }
+        }
 
         private sealed class Recorder : HttpMessageHandler
         {
