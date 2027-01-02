@@ -28,7 +28,7 @@ namespace OfficeTranslate.Core
         public string OpenAiModel { get; set; } = string.Empty;
         public string ImageModel { get; set; } = string.Empty;
         [ScriptIgnore]
-        public string SourceLanguage { get; set; } = "自动检测";
+        public string SourceLanguage { get; set; } = "韩语";
         [ScriptIgnore]
         public string TargetLanguage { get; set; } = "简体中文";
         public string UiLanguage { get; set; } = "zh-CN";
